@@ -64,6 +64,8 @@ SEERR_CONFIG = os.environ.get("SEERR_CONFIG", "/seerr-config/settings.json")
 RADARR_CONFIG = os.environ.get("RADARR_CONFIG", "/radarr-config/config.xml")
 SONARR_CONFIG = os.environ.get("SONARR_CONFIG", "/sonarr-config/config.xml")
 AUDITOR_DATA_DIR = Path(os.environ.get("AUDITOR_DATA_DIR", "/auditor"))
+WARN_DAYS = _env_int("WARN_DAYS", 90)
+PURGE_DAYS = _env_int("PURGE_DAYS", 120)
 
 
 def get_seerr_api_key() -> str:
@@ -254,14 +256,17 @@ def build_stale_embed(item: dict[str, Any]) -> discord.Embed:
     size_gb = float(item.get("size_gb") or 0.0)
     days_avail = float(item.get("days_available") or 0.0)
     plays = int(item.get("total_plays") or 0)
+    req_plays = int(item.get("requester_plays") or 0)
     requester = str(item.get("requester") or "unknown")
-    warned = str(item.get("warned_30d_at") or "").strip() or "Not sent"
+    warn_days = int(item.get("warn_days") or WARN_DAYS)
+    purge_days = int(item.get("purge_days") or PURGE_DAYS)
+    warned = str(item.get("warned_at") or item.get("warned_30d_at") or "").strip() or "Not sent"
     mtype = str(item.get("media_type") or "media").upper()
 
     embed = discord.Embed(
-        title=f"🧹 45-Day Unwatched Review: {display_title}"[:256],
+        title=f"🧹 {purge_days}-Day Unwatched Review: {display_title}"[:256],
         description=(
-            f"Requested media has **0 plays** (or untouched ≥45 days) and is taking **{size_gb:.2f} GB** on disk.\n"
+            f"Requested media has been unwatched for **≥{purge_days} days** and is taking **{size_gb:.2f} GB** on disk.\n"
             f"Choose **Keep** to exclude from future alerts or **Purge** to delete files via Radarr/Sonarr."
         ),
         color=0xE67E22,
@@ -271,8 +276,8 @@ def build_stale_embed(item: dict[str, Any]) -> discord.Embed:
     embed.add_field(name="Disk Size", value=f"**{size_gb:.2f} GB**", inline=True)
     embed.add_field(name="Days Available", value=f"{days_avail:.0f} days", inline=True)
     embed.add_field(name="Requester", value=requester, inline=True)
-    embed.add_field(name="Total Plays", value=str(plays), inline=True)
-    embed.add_field(name="30-Day Email", value=warned, inline=True)
+    embed.add_field(name="Plays (Req / All)", value=f"{req_plays} / {plays}", inline=True)
+    embed.add_field(name=f"{warn_days}-Day Email", value=warned, inline=True)
     embed.set_footer(text="Seerr Watch Auditor • Keep or Purge")
     return embed
 
@@ -578,7 +583,7 @@ class SeerrApproverBot(discord.Client):
                 posted += 1
             await interaction.followup.send(f"Posted {posted} pending request card(s).", ephemeral=True)
 
-        @self.tree.command(name="stale", description="Post interactive Keep/Purge cards for top 45-day unwatched items")
+        @self.tree.command(name="stale", description="Post interactive Keep/Purge cards for top unwatched items")
         @app_commands.describe(count="Number of items to post (1-10)")
         async def cmd_stale(interaction: discord.Interaction, count: app_commands.Range[int, 1, 10] = 5) -> None:
             if not is_owner(interaction.user.id):
@@ -587,34 +592,42 @@ class SeerrApproverBot(discord.Client):
             await interaction.response.defer(ephemeral=True)
             stale = _load_json(AUDITOR_DATA_DIR / "stale_review_queue.json", [])
             state = _load_json(AUDITOR_DATA_DIR / "state.json", {})
+            meta = _load_json(AUDITOR_DATA_DIR / "audit_meta.json", {})
             candidates = [
                 x for x in stale
                 if not state.get(str(x["media_id"]), {}).get("kept_at")
                 and not state.get(str(x["media_id"]), {}).get("deleted_at")
             ][:count]
             if not candidates:
-                await interaction.followup.send("No unwatched ≥45-day items awaiting review.", ephemeral=True)
+                await interaction.followup.send("No unwatched items awaiting purge review.", ephemeral=True)
                 return
             posted = 0
             for item in candidates:
                 mid = int(item["media_id"])
                 merged = dict(item)
+                merged.setdefault("warn_days", meta.get("warn_days", WARN_DAYS))
+                merged.setdefault("purge_days", meta.get("purge_days", PURGE_DAYS))
                 st_entry = state.get(str(mid), {})
-                if st_entry.get("warned_30d_at"):
-                    merged["warned_30d_at"] = st_entry["warned_30d_at"]
+                if st_entry.get("warned_at") or st_entry.get("warned_30d_at"):
+                    merged["warned_at"] = st_entry.get("warned_at") or st_entry.get("warned_30d_at")
                 msg = await self.post_stale_item(merged)
                 await self._update_auditor_state(mid, {"day45_posted_at": now_iso_str(), "day45_message_id": str(msg.id)})
                 posted += 1
-            await interaction.followup.send(f"Posted {posted} Day-45 Keep/Purge review card(s).", ephemeral=True)
+            await interaction.followup.send(f"Posted {posted} Keep/Purge review card(s).", ephemeral=True)
 
-        @self.tree.command(name="audit", description="Show 45-day unwatched auditor summary")
+        @self.tree.command(name="audit", description="Show unwatched auditor summary")
         async def cmd_audit(interaction: discord.Interaction) -> None:
             if not is_owner(interaction.user.id):
                 await interaction.response.send_message("⛔ Owner only.", ephemeral=True)
                 return
             stale = _load_json(AUDITOR_DATA_DIR / "stale_review_queue.json", [])
             state = _load_json(AUDITOR_DATA_DIR / "state.json", {})
-            day30 = _load_json(AUDITOR_DATA_DIR / "day30_warn_queue.json", [])
+            meta = _load_json(AUDITOR_DATA_DIR / "audit_meta.json", {})
+            warn_days = int(meta.get("warn_days") or WARN_DAYS)
+            purge_days = int(meta.get("purge_days") or PURGE_DAYS)
+            warn_q = _load_json(AUDITOR_DATA_DIR / "warn_queue.json", None)
+            if warn_q is None:
+                warn_q = _load_json(AUDITOR_DATA_DIR / "day30_warn_queue.json", [])
             active_stale = [
                 x for x in stale
                 if not state.get(str(x["media_id"]), {}).get("kept_at")
@@ -624,8 +637,8 @@ class SeerrApproverBot(discord.Client):
             kept_cnt = sum(1 for v in state.values() if v.get("kept_at"))
             purged_cnt = sum(1 for v in state.values() if v.get("deleted_at"))
             await interaction.response.send_message(
-                f"**45-Day Unwatched Queue:** {len(active_stale)} items (**{total_gb:.2f} GB**)\n"
-                f"**30-Day Email Queue:** {len(day30)} items\n"
+                f"**{purge_days}-Day Unwatched Queue:** {len(active_stale)} items (**{total_gb:.2f} GB**)\n"
+                f"**{warn_days}-Day Email Queue:** {len(warn_q)} items\n"
                 f"**Kept:** {kept_cnt} | **Purged:** {purged_cnt}\n"
                 f"Run `/stale` to review the next batch with Keep/Purge buttons.",
                 ephemeral=True,
