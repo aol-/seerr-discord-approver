@@ -1,0 +1,27 @@
+services:
+  seerr-discord-approver:
+    build: .
+    container_name: seerr-discord-approver
+    user: "1000:1000"
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8088:8088"
+    volumes:
+      - ./auditor:/auditor
+      - ./seerr-config:/seerr-config:ro
+      - ./radarr-config:/radarr-config:ro
+      - ./sonarr-config:/sonarr-config:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8088/health"]
+      interval: 1m
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    networks:
+      - external
+
+networks:
+  external:
+    external: true
