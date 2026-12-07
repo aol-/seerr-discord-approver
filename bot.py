@@ -2,9 +2,11 @@
 Seerr Discord Approver (GPL-3.0-or-later)
 
 Lightweight Discord Gateway bot + internal aiohttp webhook receiver for:
-1. Interactive Seerr request approvals (Approve / Season N Only / Deny)
-2. Interactive 45-day unwatched media review (Keep / 2-step Confirm Purge)
-3. Guild slash commands (/pending, /stale, /audit)
+1. Interactive Seerr request approvals (Approve / Season N Only / Deny / Deny & Block)
+2. Interactive unwatched media review (Keep / 2-step Confirm Purge & Blocklist)
+3. Permanent deletion pipeline (cancels active Arr/SABnzbd downloads, deletes files with
+   Radarr/Sonarr import-list exclusion, clears Seerr media, and blocklists against Plex Watchlist sync)
+4. Guild slash commands (/pending, /stale, /audit, /unblock)
 
 All interactive buttons are stateless (encoded in custom_id) and strictly locked
 to DISCORD_OWNER_IDS.
@@ -18,8 +20,9 @@ import json
 import logging
 import os
 import re
+import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import aiohttp
 from aiohttp import web
@@ -64,6 +67,8 @@ SEERR_CONFIG = os.environ.get("SEERR_CONFIG", "/seerr-config/settings.json")
 RADARR_CONFIG = os.environ.get("RADARR_CONFIG", "/radarr-config/config.xml")
 SONARR_CONFIG = os.environ.get("SONARR_CONFIG", "/sonarr-config/config.xml")
 AUDITOR_DATA_DIR = Path(os.environ.get("AUDITOR_DATA_DIR", "/auditor"))
+SABNZBD_URL = os.environ.get("SABNZBD_URL", "").rstrip("/")
+SABNZBD_API_KEY = os.environ.get("SABNZBD_API_KEY", "").strip()
 WARN_DAYS = _env_int("WARN_DAYS", 90)
 PURGE_DAYS = _env_int("PURGE_DAYS", 120)
 
@@ -136,6 +141,35 @@ async def api_request(
         return resp.status, body
 
 
+def _tokenize(text: str) -> list[str]:
+    return [t for t in re.split(r"[^a-z0-9]+", (text or "").lower()) if t]
+
+
+def _sab_slot_matches(filename: str, title: str, media_type: str, year: str = "") -> bool:
+    t_tokens = _tokenize(title)
+    if not t_tokens or len("".join(t_tokens)) < 4:
+        return False
+    f_tokens = _tokenize(filename)
+    if len(f_tokens) < len(t_tokens) or f_tokens[: len(t_tokens)] != t_tokens:
+        return False
+    rest = f_tokens[len(t_tokens) :]
+    if not rest:
+        return True
+    nxt = rest[0]
+    if media_type == "tv":
+        if re.match(r"^s\d{1,2}(e\d{1,3})?$", nxt) or nxt in ("season", "complete"):
+            return True
+        if re.match(r"^(19|20)\d{2}$", nxt) and len(rest) >= 2:
+            if re.match(r"^s\d{1,2}(e\d{1,3})?$", rest[1]) or rest[1] in ("season", "complete"):
+                return True
+        return False
+    if year and nxt == str(year):
+        return True
+    if re.match(r"^(19|20)\d{2}$", nxt):
+        return True
+    return nxt in ("2160p", "1080p", "720p", "4k", "uhd", "remux", "bluray", "web", "webdl", "webrip")
+
+
 def build_request_view(request_id: int, media_type: str, seasons: list[int]) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
     view.add_item(
@@ -160,8 +194,16 @@ def build_request_view(request_id: int, media_type: str, seasons: list[int]) -> 
         discord.ui.Button(
             label="Deny",
             emoji="❌",
-            style=discord.ButtonStyle.danger,
+            style=discord.ButtonStyle.secondary,
             custom_id=f"seerr:decline:{request_id}",
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
+            label="Deny & Block",
+            emoji="🚫",
+            style=discord.ButtonStyle.danger,
+            custom_id=f"seerr:block:{request_id}",
         )
     )
     return view
@@ -192,7 +234,7 @@ def build_purge_confirm_view(media_id: int) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
     view.add_item(
         discord.ui.Button(
-            label="Confirm Purge (Deletes Files)",
+            label="Confirm Purge & Blocklist",
             emoji="⚠️",
             style=discord.ButtonStyle.danger,
             custom_id=f"audit:purge_confirm:{media_id}",
@@ -267,7 +309,7 @@ def build_stale_embed(item: dict[str, Any]) -> discord.Embed:
         title=f"🧹 {purge_days}-Day Unwatched Review: {display_title}"[:256],
         description=(
             f"Requested media has been unwatched for **≥{purge_days} days** and is taking **{size_gb:.2f} GB** on disk.\n"
-            f"Choose **Keep** to exclude from future alerts or **Purge** to delete files via Radarr/Sonarr."
+            f"Choose **Keep** to exclude from future alerts or **Purge** to cancel queued downloads, delete files, exclude in Arr, and blocklist in Seerr."
         ),
         color=0xE67E22,
         timestamp=dt.datetime.now(dt.timezone.utc),
@@ -289,6 +331,7 @@ class SeerrApproverBot(discord.Client):
         self.http_session: aiohttp.ClientSession | None = None
         self.web_runner: web.AppRunner | None = None
         self.state_lock = asyncio.Lock()
+        self._seerr_admin_user_id: int | None = None
 
     async def setup_hook(self) -> None:
         self.http_session = aiohttp.ClientSession()
@@ -340,8 +383,11 @@ class SeerrApproverBot(discord.Client):
         total_seasons = details.get("numberOfSeasons")
         return {
             "request_id": request_id,
+            "media_id": media.get("id"),
             "media_type": mtype,
             "tmdb_id": tmdb_id,
+            "tvdb_id": media.get("tvdbId") or (details.get("externalIds") or {}).get("tvdbId"),
+            "arr_id": media.get("externalServiceId"),
             "title": title,
             "year": year,
             "requester": requester,
@@ -350,6 +396,374 @@ class SeerrApproverBot(discord.Client):
             "seasons": seasons,
             "total_seasons": total_seasons,
             "status": req_data.get("status"),
+        }
+
+    async def _get_seerr_admin_user_id(self) -> int:
+        if self._seerr_admin_user_id is not None:
+            return self._seerr_admin_user_id
+        assert self.http_session is not None
+        headers = {"X-Api-Key": get_seerr_api_key()}
+        try:
+            st, body = await api_request(self.http_session, "GET", f"{SEERR_URL}/api/v1/auth/me", headers)
+            if st == 200 and isinstance(body, dict) and body.get("id"):
+                self._seerr_admin_user_id = int(body["id"])
+                return self._seerr_admin_user_id
+        except Exception as exc:
+            log.warning("Failed fetching Seerr admin user id from /auth/me: %s", exc)
+        self._seerr_admin_user_id = 1
+        return 1
+
+    async def _blocklist_in_seerr(self, tmdb_id: int, media_type: str, title: str) -> bool:
+        assert self.http_session is not None
+        headers = {"X-Api-Key": get_seerr_api_key()}
+        admin_id = await self._get_seerr_admin_user_id()
+        payload = {
+            "tmdbId": int(tmdb_id),
+            "mediaType": media_type,
+            "title": title or f"{media_type.upper()} #{tmdb_id}",
+            "user": int(admin_id),
+        }
+        st, body = await api_request(self.http_session, "POST", f"{SEERR_URL}/api/v1/blocklist", headers, payload)
+        if st == 404:
+            st, body = await api_request(self.http_session, "POST", f"{SEERR_URL}/api/v1/blacklist", headers, payload)
+        if st in (200, 201, 204, 412):
+            log.info("Blocklisted %s tmdb=%s (%s) in Seerr (HTTP %s)", media_type, tmdb_id, title, st)
+            return True
+        log.warning("Seerr blocklist for %s tmdb=%s returned HTTP %s: %s", media_type, tmdb_id, st, body)
+        return False
+
+    async def _sweep_sabnzbd_queue(self, arr_url: str, arr_key: str, title: str, media_type: str, year: str = "") -> int:
+        assert self.http_session is not None
+        if not title or len("".join(_tokenize(title))) < 4:
+            return 0
+        targets: list[tuple[str, str]] = []
+        if SABNZBD_URL and SABNZBD_API_KEY:
+            targets.append((SABNZBD_URL, SABNZBD_API_KEY))
+        else:
+            try:
+                st, clients = await api_request(
+                    self.http_session, "GET", f"{arr_url}/api/v3/downloadclient", {"X-Api-Key": arr_key}
+                )
+                if st == 200 and isinstance(clients, list):
+                    for cl in clients:
+                        if not cl.get("enable") or str(cl.get("implementation") or "").lower() != "sabnzbd":
+                            continue
+                        fmap = {f.get("name"): f.get("value") for f in (cl.get("fields") or []) if isinstance(f, dict)}
+                        host = str(fmap.get("host") or "").strip()
+                        port = fmap.get("port") or 8080
+                        api_key = str(fmap.get("apiKey") or "").strip()
+                        use_ssl = bool(fmap.get("useSsl"))
+                        url_base = str(fmap.get("urlBase") or "").strip().strip("/")
+                        if host and api_key:
+                            scheme = "https" if use_ssl else "http"
+                            base = f"{scheme}://{host}:{port}" + (f"/{url_base}" if url_base else "")
+                            targets.append((base, api_key))
+            except Exception as exc:
+                log.warning("Could not inspect Arr download clients for SABnzbd sweep: %s", exc)
+
+        removed = 0
+        for sab_base, sab_key in targets:
+            try:
+                q_url = f"{sab_base}/api?mode=queue&output=json&apikey={urllib.parse.quote(sab_key)}"
+                st, qbody = await api_request(self.http_session, "GET", q_url)
+                if st != 200 or not isinstance(qbody, dict):
+                    continue
+                slots = (qbody.get("queue") or {}).get("slots") or []
+                for slot in slots:
+                    fname = str(slot.get("filename") or "")
+                    nzo_id = str(slot.get("nzo_id") or "")
+                    if nzo_id and _sab_slot_matches(fname, title, media_type, year):
+                        del_url = (
+                            f"{sab_base}/api?mode=queue&name=delete&value={urllib.parse.quote(nzo_id)}"
+                            f"&del_files=1&output=json&apikey={urllib.parse.quote(sab_key)}"
+                        )
+                        dst, _ = await api_request(self.http_session, "GET", del_url)
+                        if dst == 200:
+                            removed += 1
+                            log.info("Removed queued SABnzbd job %s (%s)", nzo_id, fname)
+            except Exception as exc:
+                log.warning("SABnzbd queue sweep against %s failed: %s", sab_base, exc)
+        return removed
+
+    async def purge_and_block_media(
+        self,
+        *,
+        media_type: str,
+        tmdb_id: int | None,
+        tvdb_id: int | None = None,
+        arr_id: int | None = None,
+        media_id: int | None = None,
+        title: str = "",
+        year: str = "",
+        blocklist_in_seerr: bool = True,
+    ) -> dict[str, Any]:
+        assert self.http_session is not None
+        seerr_headers = {"X-Api-Key": get_seerr_api_key()}
+
+        # 1. Hydrate missing metadata from Seerr before deleting the media record
+        if media_id and (not tmdb_id or (media_type == "tv" and not tvdb_id) or not arr_id):
+            mst, mbody = await api_request(self.http_session, "GET", f"{SEERR_URL}/api/v1/media/{media_id}", seerr_headers)
+            if mst == 200 and isinstance(mbody, dict):
+                tmdb_id = tmdb_id or mbody.get("tmdbId")
+                tvdb_id = tvdb_id or mbody.get("tvdbId")
+                arr_id = arr_id or mbody.get("externalServiceId")
+                if mbody.get("mediaType"):
+                    media_type = str(mbody["mediaType"])
+
+        if tmdb_id and (not title or (media_type == "tv" and not tvdb_id) or not year):
+            dst, dbody = await api_request(
+                self.http_session, "GET", f"{SEERR_URL}/api/v1/{media_type}/{int(tmdb_id)}", seerr_headers
+            )
+            if dst == 200 and isinstance(dbody, dict):
+                title = title or str(dbody.get("title") or dbody.get("name") or "")
+                date_str = str(dbody.get("releaseDate") or dbody.get("firstAirDate") or "")
+                if not year and len(date_str) >= 4:
+                    year = date_str[:4]
+                if media_type == "tv" and not tvdb_id:
+                    tvdb_id = (dbody.get("externalIds") or {}).get("tvdbId")
+
+        queue_cancelled = 0
+        arr_deleted = False
+        arr_excluded = False
+
+        # 2. Cancel active/queued downloads BEFORE deleting series/movie & add import-list exclusion
+        if media_type == "movie":
+            rkey = get_xml_api_key("RADARR_API_KEY", RADARR_CONFIG)
+            if rkey:
+                rhdr = {"X-Api-Key": rkey}
+                if not arr_id and tmdb_id:
+                    lst, lbody = await api_request(
+                        self.http_session, "GET", f"{RADARR_URL}/api/v3/movie?tmdbId={int(tmdb_id)}", rhdr
+                    )
+                    if lst == 200 and isinstance(lbody, list) and lbody:
+                        arr_id = int(lbody[0]["id"])
+                        title = title or str(lbody[0].get("title") or "")
+                        year = year or str(lbody[0].get("year") or "")
+
+                if arr_id:
+                    qst, qbody = await api_request(
+                        self.http_session,
+                        "GET",
+                        f"{RADARR_URL}/api/v3/queue?pageSize=200&includeUnknownMovieItems=true",
+                        rhdr,
+                    )
+                    if qst == 200 and isinstance(qbody, dict):
+                        qids = {
+                            int(rec["id"])
+                            for rec in (qbody.get("records") or [])
+                            if rec.get("id") is not None and rec.get("movieId") == int(arr_id)
+                        }
+                        for qid in qids:
+                            dq_st, _ = await api_request(
+                                self.http_session,
+                                "DELETE",
+                                f"{RADARR_URL}/api/v3/queue/{qid}?removeFromClient=true&blocklist=false",
+                                rhdr,
+                            )
+                            if dq_st in (200, 204):
+                                queue_cancelled += 1
+
+                queue_cancelled += await self._sweep_sabnzbd_queue(RADARR_URL, rkey, title, "movie", year)
+
+                if arr_id:
+                    st, body = await api_request(
+                        self.http_session,
+                        "DELETE",
+                        f"{RADARR_URL}/api/v3/movie/{int(arr_id)}?deleteFiles=true&addImportExclusion=true",
+                        rhdr,
+                    )
+                    if st not in (200, 204, 404):
+                        raise RuntimeError(f"Radarr DELETE HTTP {st}: {body}")
+                    arr_deleted = st in (200, 204)
+                    if arr_deleted:
+                        arr_excluded = True
+
+                if tmdb_id:
+                    est, ebody = await api_request(self.http_session, "GET", f"{RADARR_URL}/api/v3/exclusions", rhdr)
+                    existing_tmdbs = (
+                        {int(x.get("tmdbId", -1)) for x in ebody if isinstance(x, dict)}
+                        if (est == 200 and isinstance(ebody, list))
+                        else set()
+                    )
+                    if int(tmdb_id) in existing_tmdbs:
+                        arr_excluded = True
+                    else:
+                        yr_int = int(year) if str(year).isdigit() else 0
+                        pst, pbody = await api_request(
+                            self.http_session,
+                            "POST",
+                            f"{RADARR_URL}/api/v3/exclusions",
+                            rhdr,
+                            {"tmdbId": int(tmdb_id), "movieTitle": title or f"TMDB {tmdb_id}", "movieYear": yr_int},
+                        )
+                        if pst in (200, 201, 204):
+                            arr_excluded = True
+                        else:
+                            log.warning("Radarr POST /exclusions for tmdb=%s returned HTTP %s: %s", tmdb_id, pst, pbody)
+        else:
+            skey = get_xml_api_key("SONARR_API_KEY", SONARR_CONFIG)
+            if skey:
+                shdr = {"X-Api-Key": skey}
+                if not arr_id and tvdb_id:
+                    lst, lbody = await api_request(
+                        self.http_session, "GET", f"{SONARR_URL}/api/v3/series?tvdbId={int(tvdb_id)}", shdr
+                    )
+                    if lst == 200 and isinstance(lbody, list) and lbody:
+                        arr_id = int(lbody[0]["id"])
+                        title = title or str(lbody[0].get("title") or "")
+                        year = year or str(lbody[0].get("year") or "")
+
+                if arr_id:
+                    qst, qbody = await api_request(
+                        self.http_session,
+                        "GET",
+                        f"{SONARR_URL}/api/v3/queue?pageSize=200&includeUnknownSeriesItems=true",
+                        shdr,
+                    )
+                    if qst == 200 and isinstance(qbody, dict):
+                        qids = {
+                            int(rec["id"])
+                            for rec in (qbody.get("records") or [])
+                            if rec.get("id") is not None and rec.get("seriesId") == int(arr_id)
+                        }
+                        for qid in qids:
+                            dq_st, _ = await api_request(
+                                self.http_session,
+                                "DELETE",
+                                f"{SONARR_URL}/api/v3/queue/{qid}?removeFromClient=true&blocklist=false",
+                                shdr,
+                            )
+                            if dq_st in (200, 204):
+                                queue_cancelled += 1
+
+                queue_cancelled += await self._sweep_sabnzbd_queue(SONARR_URL, skey, title, "tv", year)
+
+                if arr_id:
+                    st, body = await api_request(
+                        self.http_session,
+                        "DELETE",
+                        f"{SONARR_URL}/api/v3/series/{int(arr_id)}?deleteFiles=true&addImportListExclusion=true",
+                        shdr,
+                    )
+                    if st not in (200, 204, 404):
+                        raise RuntimeError(f"Sonarr DELETE HTTP {st}: {body}")
+                    arr_deleted = st in (200, 204)
+                    if arr_deleted:
+                        arr_excluded = True
+
+                if tvdb_id:
+                    est, ebody = await api_request(
+                        self.http_session, "GET", f"{SONARR_URL}/api/v3/importlistexclusion", shdr
+                    )
+                    existing_tvdbs = (
+                        {int(x.get("tvdbId", -1)) for x in ebody if isinstance(x, dict)}
+                        if (est == 200 and isinstance(ebody, list))
+                        else set()
+                    )
+                    if int(tvdb_id) in existing_tvdbs:
+                        arr_excluded = True
+                    else:
+                        pst, pbody = await api_request(
+                            self.http_session,
+                            "POST",
+                            f"{SONARR_URL}/api/v3/importlistexclusion",
+                            shdr,
+                            {"tvdbId": int(tvdb_id), "title": title or f"TVDB {tvdb_id}"},
+                        )
+                        if pst in (200, 201, 204):
+                            arr_excluded = True
+                        else:
+                            log.warning("Sonarr POST /importlistexclusion for tvdb=%s returned HTTP %s: %s", tvdb_id, pst, pbody)
+
+        # 3. Clear Seerr media row FIRST (Blocklist -> Media has ON DELETE CASCADE), then add to Seerr Blocklist
+        if media_id:
+            s_st, s_body = await api_request(
+                self.http_session, "DELETE", f"{SEERR_URL}/api/v1/media/{int(media_id)}", seerr_headers
+            )
+            if s_st not in (200, 204, 404):
+                log.warning("Seerr media %s delete returned HTTP %s: %s", media_id, s_st, s_body)
+
+        blocklisted = False
+        if blocklist_in_seerr and tmdb_id:
+            blocklisted = await self._blocklist_in_seerr(int(tmdb_id), media_type, title)
+
+        return {
+            "tmdb_id": tmdb_id,
+            "tvdb_id": tvdb_id,
+            "arr_id": arr_id,
+            "title": title,
+            "queue_cancelled": queue_cancelled,
+            "arr_deleted": arr_deleted,
+            "arr_excluded": arr_excluded,
+            "blocklisted": blocklisted,
+        }
+
+    async def unblock_media(self, tmdb_id: int, media_type: str, tvdb_id: int | None = None) -> dict[str, Any]:
+        assert self.http_session is not None
+        seerr_headers = {"X-Api-Key": get_seerr_api_key()}
+
+        if media_type == "tv" and not tvdb_id:
+            dst, dbody = await api_request(
+                self.http_session, "GET", f"{SEERR_URL}/api/v1/tv/{int(tmdb_id)}", seerr_headers
+            )
+            if dst == 200 and isinstance(dbody, dict):
+                tvdb_id = (dbody.get("externalIds") or {}).get("tvdbId")
+
+        bst, bbody = await api_request(
+            self.http_session,
+            "DELETE",
+            f"{SEERR_URL}/api/v1/blocklist/{int(tmdb_id)}?mediaType={media_type}",
+            seerr_headers,
+        )
+        if bst == 404:
+            bst2, _ = await api_request(
+                self.http_session,
+                "DELETE",
+                f"{SEERR_URL}/api/v1/blacklist/{int(tmdb_id)}?mediaType={media_type}",
+                seerr_headers,
+            )
+            if bst2 in (200, 204):
+                bst = bst2
+        seerr_unblocked = bst in (200, 204)
+
+        arr_unexcluded = False
+        if media_type == "movie":
+            rkey = get_xml_api_key("RADARR_API_KEY", RADARR_CONFIG)
+            if rkey:
+                rhdr = {"X-Api-Key": rkey}
+                est, ebody = await api_request(self.http_session, "GET", f"{RADARR_URL}/api/v3/exclusions", rhdr)
+                if est == 200 and isinstance(ebody, list):
+                    for ex in ebody:
+                        if int(ex.get("tmdbId", -1)) == int(tmdb_id) and ex.get("id") is not None:
+                            dst, _ = await api_request(
+                                self.http_session, "DELETE", f"{RADARR_URL}/api/v3/exclusions/{ex['id']}", rhdr
+                            )
+                            if dst in (200, 204):
+                                arr_unexcluded = True
+        elif tvdb_id:
+            skey = get_xml_api_key("SONARR_API_KEY", SONARR_CONFIG)
+            if skey:
+                shdr = {"X-Api-Key": skey}
+                est, ebody = await api_request(
+                    self.http_session, "GET", f"{SONARR_URL}/api/v3/importlistexclusion", shdr
+                )
+                if est == 200 and isinstance(ebody, list):
+                    for ex in ebody:
+                        if int(ex.get("tvdbId", -1)) == int(tvdb_id) and ex.get("id") is not None:
+                            dst, _ = await api_request(
+                                self.http_session,
+                                "DELETE",
+                                f"{SONARR_URL}/api/v3/importlistexclusion/{ex['id']}",
+                                shdr,
+                            )
+                            if dst in (200, 204):
+                                arr_unexcluded = True
+
+        return {
+            "seerr_unblocked": seerr_unblocked,
+            "seerr_status": bst,
+            "arr_unexcluded": arr_unexcluded,
+            "tvdb_id": tvdb_id,
         }
 
     async def post_pending_request(self, info: dict[str, Any], channel: discord.abc.Messageable | None = None) -> discord.Message:
@@ -462,6 +876,30 @@ class SeerrApproverBot(discord.Client):
             st, body = await api_request(self.http_session, "POST", f"{SEERR_URL}/api/v1/request/{request_id}/decline", headers)
             status_text = f"❌ Denied by {interaction.user.mention} at {now_utc_str()}"
             color = 0xE74C3C
+        elif action == "block":
+            info = await self.fetch_seerr_request_details(request_id)
+            st, body = await api_request(self.http_session, "POST", f"{SEERR_URL}/api/v1/request/{request_id}/decline", headers)
+            if st not in (200, 201, 204, 404, 409):
+                raise RuntimeError(f"Seerr decline HTTP {st}: {body}")
+            res = await self.purge_and_block_media(
+                media_type=str(info["media_type"]),
+                tmdb_id=info.get("tmdb_id"),
+                tvdb_id=info.get("tvdb_id"),
+                arr_id=info.get("arr_id"),
+                media_id=info.get("media_id"),
+                title=str(info.get("title") or ""),
+                year=str(info.get("year") or ""),
+                blocklist_in_seerr=True,
+            )
+            notes = ["blocklisted in Seerr (blocks Watchlist auto-requests)"] if res["blocklisted"] else []
+            if res["arr_excluded"]:
+                notes.append("excluded in Arr")
+            if res["queue_cancelled"]:
+                notes.append(f"cancelled {res['queue_cancelled']} queued download(s)")
+            suffix = f" ({', '.join(notes)})" if notes else ""
+            status_text = f"🚫 Denied & Blocklisted by {interaction.user.mention} at {now_utc_str()}{suffix}"
+            color = 0x992D22
+            st = 200
         else:
             raise RuntimeError(f"Unknown action: {action}")
 
@@ -506,51 +944,42 @@ class SeerrApproverBot(discord.Client):
             item = self._lookup_media_item(media_id)
             if not item:
                 raise RuntimeError(f"media:{media_id} not found in auditor state")
-            arr_id = item.get("arr_id")
             mtype = str(item.get("media_type") or "movie")
             size_gb = float(item.get("size_gb") or 0.0)
 
-            if arr_id:
-                if mtype == "movie":
-                    rkey = get_xml_api_key("RADARR_API_KEY", RADARR_CONFIG)
-                    st, body = await api_request(
-                        self.http_session,
-                        "DELETE",
-                        f"{RADARR_URL}/api/v3/movie/{arr_id}?deleteFiles=true",
-                        {"X-Api-Key": rkey},
-                    )
-                    if st not in (200, 204, 404):
-                        raise RuntimeError(f"Radarr DELETE HTTP {st}: {body}")
-                else:
-                    skey = get_xml_api_key("SONARR_API_KEY", SONARR_CONFIG)
-                    st, body = await api_request(
-                        self.http_session,
-                        "DELETE",
-                        f"{SONARR_URL}/api/v3/series/{arr_id}?deleteFiles=true",
-                        {"X-Api-Key": skey},
-                    )
-                    if st not in (200, 204, 404):
-                        raise RuntimeError(f"Sonarr DELETE HTTP {st}: {body}")
-
-            s_st, s_body = await api_request(
-                self.http_session,
-                "DELETE",
-                f"{SEERR_URL}/api/v1/media/{media_id}",
-                {"X-Api-Key": get_seerr_api_key()},
+            res = await self.purge_and_block_media(
+                media_type=mtype,
+                tmdb_id=item.get("tmdb_id"),
+                tvdb_id=item.get("tvdb_id"),
+                arr_id=item.get("arr_id"),
+                media_id=media_id,
+                title=str(item.get("title") or ""),
+                year=str(item.get("year") or ""),
+                blocklist_in_seerr=True,
             )
-            if s_st not in (200, 204, 404):
-                log.warning("Seerr media %s delete returned HTTP %s: %s", media_id, s_st, s_body)
 
             await self._update_auditor_state(
                 media_id,
-                {"deleted_at": now_iso_str(), "deleted_by": str(interaction.user)},
+                {
+                    "deleted_at": now_iso_str(),
+                    "deleted_by": str(interaction.user),
+                    "blocklisted": bool(res["blocklisted"]),
+                },
                 remove_from_stale=True,
             )
+            extras = []
+            if res["queue_cancelled"]:
+                extras.append(f"cancelled {res['queue_cancelled']} queued download(s)")
+            if res["arr_excluded"]:
+                extras.append("excluded in Arr")
+            if res["blocklisted"]:
+                extras.append("blocklisted against Watchlist re-requests")
+            extra_txt = f" • {' • '.join(extras)}" if extras else ""
             embed = interaction.message.embeds[0].copy() if (interaction.message and interaction.message.embeds) else discord.Embed()
             embed.color = 0x992D22
             embed.add_field(
                 name="Decision",
-                value=f"🗑️ Purged by {interaction.user.mention} at {now_utc_str()} — reclaimed **{size_gb:.2f} GB**",
+                value=f"🗑️ Purged by {interaction.user.mention} at {now_utc_str()} — reclaimed **{size_gb:.2f} GB**{extra_txt}",
                 inline=False,
             )
             await interaction.message.edit(embed=embed, view=None)
@@ -641,6 +1070,30 @@ class SeerrApproverBot(discord.Client):
                 f"**{warn_days}-Day Email Queue:** {len(warn_q)} items\n"
                 f"**Kept:** {kept_cnt} | **Purged:** {purged_cnt}\n"
                 f"Run `/stale` to review the next batch with Keep/Purge buttons.",
+                ephemeral=True,
+            )
+
+        @self.tree.command(name="unblock", description="Remove a title from Seerr blocklist and Radarr/Sonarr exclusions")
+        @app_commands.describe(
+            media_type="Media type (movie or tv)",
+            tmdb_id="TMDB ID of the movie or TV show to unblock",
+            tvdb_id="Optional TVDB ID (auto-resolved via Seerr for TV shows if omitted)",
+        )
+        async def cmd_unblock(
+            interaction: discord.Interaction,
+            media_type: Literal["movie", "tv"],
+            tmdb_id: int,
+            tvdb_id: int | None = None,
+        ) -> None:
+            if not is_owner(interaction.user.id):
+                await interaction.response.send_message("⛔ Owner only.", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            res = await self.unblock_media(tmdb_id=tmdb_id, media_type=media_type, tvdb_id=tvdb_id)
+            seerr_msg = "removed ✅" if res["seerr_unblocked"] else f"not found / HTTP {res['seerr_status']}"
+            arr_msg = "removed ✅" if res["arr_unexcluded"] else "none found"
+            await interaction.followup.send(
+                f"Unblock result for `{media_type}` TMDB `{tmdb_id}`: Seerr blocklist: {seerr_msg} | Arr exclusion: {arr_msg}",
                 ephemeral=True,
             )
 
