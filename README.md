@@ -1,4 +1,4 @@
-# Seerr Discord Approver (`v1.2.0`)
+# Seerr Discord Approver (`v1.2.1`)
 
 Lightweight, self-hosted Discord Gateway bot and webhook receiver for interactive **Seerr** request approvals and unwatched media cleanup with permanent watchlist blocklisting.
 
@@ -6,7 +6,7 @@ Lightweight, self-hosted Discord Gateway bot and webhook receiver for interactiv
 
 - **Interactive Request Approvals (`MEDIA_PENDING`):** Receives Seerr webhook events and posts rich embeds with **Approve**, **Season N Only** (for multi-season TV requests), **Deny**, and **Deny & Block** (declines, cancels queued downloads, adds Arr import-list exclusion, and blocklists in Seerr so Plex Watchlist Sync cannot re-request it).
 - **Interactive Unwatched Review & Permanent Purge:** Works alongside [`seerr-watch-auditor`](https://github.com/aol-/seerr-watch-auditor) to post **Keep** and **Purge** (2-step **Confirm Purge & Blocklist**) buttons that:
-  1. Cancel active/queued downloads in Sonarr/Radarr (with `removeFromClient=true`) and sweep matching SABnzbd queue items before deleting so already-queued grabs never finish downloading afterward.
+  1. Cancel active/queued downloads in Sonarr/Radarr (with `removeFromClient=true`) and sweep matching SABnzbd queue items before deleting so already-queued grabs never finish downloading afterward (automatically resolves unredacted SABnzbd API keys from mounted Radarr/Sonarr SQLite DBs, `sabnzbd.ini`, or optional `SABNZBD_URL`/`SABNZBD_API_KEY` env overrides, avoiding Sonarr v4 / Radarr v5 `/api/v3/downloadclient` masked `"********"` keys).
   2. Delete files via Radarr/Sonarr with permanent import-list exclusions (`addImportExclusion=true` / `addImportListExclusion=true` + idempotent exclusion fallback).
   3. Clear the Seerr media entry and immediately add the TMDB ID to Seerr's `blocklist` (`POST /api/v1/blocklist`, with `/api/v1/blacklist` fallback) so no user's Plex Watchlist can automatically re-request purged media.
 - **Stateless Buttons:** Button actions are encoded in `custom_id`, so buttons remain functional across container and host reboots.
