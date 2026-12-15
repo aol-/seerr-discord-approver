@@ -382,7 +382,7 @@ def build_stale_embed(item: dict[str, Any]) -> discord.Embed:
     requester = str(item.get("requester") or "unknown")
     warn_days = int(item.get("warn_days") or WARN_DAYS)
     purge_days = int(item.get("purge_days") or PURGE_DAYS)
-    warned = str(item.get("warned_at") or item.get("warned_30d_at") or "").strip() or "Not sent"
+    warned = str(item.get("warned_at") or item.get("warned_30d_at") or item.get("user_notified_at") or "").strip()[:10] or "—"
     mtype = str(item.get("media_type") or "media").upper()
 
     embed = discord.Embed(
@@ -399,9 +399,72 @@ def build_stale_embed(item: dict[str, Any]) -> discord.Embed:
     embed.add_field(name="Days Available", value=f"{days_avail:.0f} days", inline=True)
     embed.add_field(name="Requester", value=requester, inline=True)
     embed.add_field(name="Plays (Req / All)", value=f"{req_plays} / {plays}", inline=True)
-    embed.add_field(name=f"{warn_days}-Day Email", value=warned, inline=True)
+    embed.add_field(name=f"{warn_days}-Day Alert", value=warned, inline=True)
     embed.set_footer(text="Seerr Watch Auditor • Keep or Purge")
     return embed
+
+
+def build_warn_embeds(
+    items: list[dict[str, Any]],
+    warn_days: int,
+    purge_days: int,
+    grace_days: int,
+    manual_notice: bool = False,
+) -> list[discord.Embed]:
+    total_gb = sum(float(x.get("size_gb") or 0.0) for x in items)
+    chunk_size = 15
+    chunks = [items[i : i + chunk_size] for i in range(0, len(items), chunk_size)]
+    embeds: list[discord.Embed] = []
+    for idx, chunk in enumerate(chunks, start=1):
+        if manual_notice and len(items) == 1:
+            it0 = chunk[0]
+            t0 = str(it0.get("title") or f"media:{it0.get('media_id')}")
+            y0 = str(it0.get("year") or "")
+            disp0 = f"{t0} ({y0})" if y0 else t0
+            title = f"📌 Unwatched Notice Logged: {disp0}"[:256]
+            color = 0x3498DB
+        else:
+            part_suffix = f" [{idx}/{len(chunks)}]" if len(chunks) > 1 else ""
+            plural = "" if len(items) == 1 else "s"
+            title = f"⏳ {warn_days}-Day Unwatched Heads-Up ({len(items)} item{plural} • {total_gb:.2f} GB){part_suffix}"[:256]
+            color = 0xF1C40F
+
+        lines: list[str] = []
+        if idx == 1:
+            if manual_notice:
+                lines.append("Manual unwatched notice logged to Discord (no user emails sent).")
+            else:
+                lines.append(
+                    f"Requested media unwatched for **≥{warn_days} days** — interactive Keep/Purge review triggers in **~{grace_days} days** (Day {purge_days})."
+                )
+            lines.append("")
+
+        for it in chunk:
+            mid = int(it["media_id"])
+            t = str(it.get("title") or f"media:{mid}")
+            y = str(it.get("year") or "")
+            disp = f"{t} ({y})" if y else t
+            mtype = str(it.get("media_type") or "media").upper()
+            size_gb = float(it.get("size_gb") or 0.0)
+            days_avail = float(it.get("days_available") or 0.0)
+            requester = str(it.get("requester") or "unknown")
+            req_plays = int(it.get("requester_plays") or 0)
+            plays = int(it.get("total_plays") or 0)
+            lines.append(
+                f"• `media:{mid}` **{disp}** ({mtype}) — **{size_gb:.2f} GB** • req by `{requester}` • {days_avail:.0f}d avail • {req_plays}/{plays} plays"
+            )
+
+        embed = discord.Embed(
+            title=title,
+            description="\n".join(lines)[:4000],
+            color=color,
+            timestamp=dt.datetime.now(dt.timezone.utc),
+        )
+        embed.set_footer(
+            text=f"Seerr Watch Auditor • Discord-only (no emails sent) • Keep/Purge review at Day {purge_days}"
+        )
+        embeds.append(embed)
+    return embeds
 
 
 class SeerrApproverBot(discord.Client):
@@ -722,7 +785,7 @@ class SeerrApproverBot(discord.Client):
                             rhdr,
                             {"tmdbId": int(tmdb_id), "movieTitle": title or f"TMDB {tmdb_id}", "movieYear": yr_int},
                         )
-                        if pst in (200, 201, 204):
+                        if pst in (200, 201, 204, 409):
                             arr_excluded = True
                         else:
                             log.warning("Radarr POST /exclusions for tmdb=%s returned HTTP %s: %s", tmdb_id, pst, pbody)
@@ -798,7 +861,7 @@ class SeerrApproverBot(discord.Client):
                             shdr,
                             {"tvdbId": int(tvdb_id), "title": title or f"TVDB {tvdb_id}"},
                         )
-                        if pst in (200, 201, 204):
+                        if pst in (200, 201, 204, 409):
                             arr_excluded = True
                         else:
                             log.warning("Sonarr POST /importlistexclusion for tvdb=%s returned HTTP %s: %s", tvdb_id, pst, pbody)
@@ -916,6 +979,23 @@ class SeerrApproverBot(discord.Client):
         embed = build_stale_embed(item)
         view = build_stale_view(int(item["media_id"]))
         return await target.send(embed=embed, view=view)
+
+    async def post_warn_digest(
+        self,
+        items: list[dict[str, Any]],
+        warn_days: int,
+        purge_days: int,
+        grace_days: int,
+        manual_notice: bool = False,
+        channel: discord.abc.Messageable | None = None,
+    ) -> discord.Message:
+        target = channel or await self.get_channel_target()
+        embeds = build_warn_embeds(items, warn_days, purge_days, grace_days, manual_notice=manual_notice)
+        last_msg: discord.Message | None = None
+        for embed in embeds:
+            last_msg = await target.send(embed=embed)
+        assert last_msg is not None
+        return last_msg
 
     async def _update_auditor_state(self, media_id: int, updates: dict[str, Any], remove_from_stale: bool = False) -> None:
         async with self.state_lock:
@@ -1195,7 +1275,7 @@ class SeerrApproverBot(discord.Client):
             purged_cnt = sum(1 for v in state.values() if v.get("deleted_at"))
             await interaction.response.send_message(
                 f"**{purge_days}-Day Unwatched Queue:** {len(active_stale)} items (**{total_gb:.2f} GB**)\n"
-                f"**{warn_days}-Day Email Queue:** {len(warn_q)} items\n"
+                f"**{warn_days}-Day Warning Queue:** {len(warn_q)} items (Discord-only)\n"
                 f"**Kept:** {kept_cnt} | **Purged:** {purged_cnt}\n"
                 f"Run `/stale` to review the next batch with Keep/Purge buttons.",
                 ephemeral=True,
@@ -1237,6 +1317,7 @@ class SeerrApproverBot(discord.Client):
         app.router.add_get("/health", self._http_health)
         app.router.add_post("/webhook/seerr", self._http_seerr_webhook)
         app.router.add_post("/webhook/stale", self._http_stale_webhook)
+        app.router.add_post("/webhook/warn", self._http_warn_webhook)
         self.web_runner = web.AppRunner(app)
         await self.web_runner.setup()
         site = web.TCPSite(self.web_runner, "0.0.0.0", HTTP_PORT)
@@ -1274,6 +1355,20 @@ class SeerrApproverBot(discord.Client):
             return web.json_response({"error": "missing media_id"}, status=400)
         msg = await self.post_stale_item(item)
         return web.json_response({"ok": True, "media_id": int(item["media_id"]), "message_id": str(msg.id)})
+
+    async def _http_warn_webhook(self, request: web.Request) -> web.Response:
+        if not self._auth_ok(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        payload = await request.json()
+        items = payload.get("items")
+        if not isinstance(items, list) or not items:
+            return web.json_response({"error": "missing items"}, status=400)
+        warn_days = int(payload.get("warn_days") or WARN_DAYS)
+        purge_days = int(payload.get("purge_days") or PURGE_DAYS)
+        grace_days = int(payload.get("grace_days") or max(1, purge_days - warn_days))
+        manual_notice = bool(payload.get("manual_notice", False))
+        msg = await self.post_warn_digest(items, warn_days, purge_days, grace_days, manual_notice=manual_notice)
+        return web.json_response({"ok": True, "posted": len(items), "message_id": str(msg.id)})
 
 
 def main() -> None:
