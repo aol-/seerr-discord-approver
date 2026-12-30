@@ -23,9 +23,11 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
+import sys
 import time
 import urllib.parse
 from collections import OrderedDict
@@ -104,7 +106,7 @@ except ModuleNotFoundError:  # pragma: no cover - enables CLI --help and offline
             *,
             title: str | None = None,
             description: str | None = None,
-            color: int = 0,
+            color: int | None = None,
             url: str | None = None,
             timestamp: dt.datetime | None = None,
         ) -> None:
@@ -138,6 +140,29 @@ except ModuleNotFoundError:  # pragma: no cover - enables CLI --help and offline
             dup.thumbnail_url = self.thumbnail_url
             dup.footer_text = self.footer_text
             return dup
+
+        def to_dict(self) -> dict[str, Any]:
+            out: dict[str, Any] = {"type": "rich"}
+            if self.title is not None:
+                out["title"] = self.title
+            if self.description is not None:
+                out["description"] = self.description
+            if self.color is not None:
+                out["color"] = int(self.color)
+            if self.url is not None:
+                out["url"] = self.url
+            if self.timestamp is not None:
+                out["timestamp"] = self.timestamp.isoformat()
+            if self.fields:
+                out["fields"] = [
+                    {"name": f.name, "value": f.value, "inline": bool(f.inline)}
+                    for f in self.fields
+                ]
+            if self.thumbnail_url is not None:
+                out["thumbnail"] = {"url": self.thumbnail_url}
+            if self.footer_text is not None:
+                out["footer"] = {"text": self.footer_text}
+            return out
 
     class _FallbackIntents:
         @staticmethod
@@ -221,7 +246,7 @@ except ModuleNotFoundError:  # pragma: no cover - enables CLI --help and offline
     discord = _FallbackDiscord()  # type: ignore[assignment]
     app_commands = _FallbackAppCommands()  # type: ignore[assignment]
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -443,6 +468,115 @@ def _coerce_int(val: Any) -> int | None:
     return None
 
 
+def _safe_nonneg_float(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        num = float(val)
+    except (ValueError, TypeError, OverflowError):
+        return default
+    if not math.isfinite(num) or num < 0.0:
+        return default
+    return num
+
+
+def _safe_nonneg_int(val: Any, default: int = 0) -> int:
+    parsed = _coerce_int(val)
+    if parsed is None or parsed < 0:
+        return default
+    return parsed
+
+
+def compute_seerr_dedup_key(notification_type: str, request_id: int) -> str:
+    return f"seerr:{notification_type}:{int(request_id)}"
+
+
+def compute_stale_dedup_key(media_id: int) -> str:
+    return f"stale:{int(media_id)}"
+
+
+def compute_warn_dedup_key(
+    items: list[dict[str, Any]],
+    warn_days: int,
+    purge_days: int,
+    manual_notice: bool,
+) -> str:
+    ids_sig = ",".join(str(x) for x in sorted(int(it["media_id"]) for it in items))
+    digest_hash = hashlib.sha256(
+        f"{bool(manual_notice)}:{int(warn_days)}:{int(purge_days)}:{ids_sig}".encode("utf-8")
+    ).hexdigest()[:16]
+    return f"warn:{digest_hash}"
+
+
+def validate_warn_payload(payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Validate /webhook/warn JSON payload. Returns (parsed, error_code, error_message)."""
+    items = payload.get("items")
+    if not isinstance(items, list) or not items:
+        return None, "missing_items", "missing items"
+    valid_items: list[dict[str, Any]] = []
+    for it in items:
+        if not isinstance(it, dict):
+            return None, "invalid_item", "every item must be an object with positive integer media_id"
+        mid = _coerce_int(it.get("media_id"))
+        if mid is None or mid <= 0:
+            return None, "invalid_media_id", "every item must have a positive integer media_id"
+        norm_item = dict(it)
+        norm_item["media_id"] = mid
+        valid_items.append(norm_item)
+
+    def _parse_pos_day(raw_val: Any, default_val: int, field_name: str) -> tuple[int | None, str | None, str | None]:
+        if raw_val is None or raw_val == "":
+            return max(1, int(default_val)), None, None
+        parsed = _coerce_int(raw_val)
+        if parsed is None or parsed <= 0:
+            return None, f"invalid_{field_name}", f"{field_name} must be a positive integer"
+        return parsed, None, None
+
+    warn_days, err_c, err_m = _parse_pos_day(payload.get("warn_days"), WARN_DAYS, "warn_days")
+    if err_c is not None or warn_days is None:
+        return None, err_c, err_m
+    purge_days, err_c, err_m = _parse_pos_day(payload.get("purge_days"), PURGE_DAYS, "purge_days")
+    if err_c is not None or purge_days is None:
+        return None, err_c, err_m
+    grace_days, err_c, err_m = _parse_pos_day(
+        payload.get("grace_days"), max(1, purge_days - warn_days), "grace_days"
+    )
+    if err_c is not None or grace_days is None:
+        return None, err_c, err_m
+    manual_notice = bool(_coerce_bool(payload.get("manual_notice")))
+    dedup_key = compute_warn_dedup_key(valid_items, warn_days, purge_days, manual_notice)
+    return {
+        "items": valid_items,
+        "warn_days": warn_days,
+        "purge_days": purge_days,
+        "grace_days": grace_days,
+        "manual_notice": manual_notice,
+        "dedup_key": dedup_key,
+    }, None, None
+
+
+def embed_to_dict(embed: Any) -> dict[str, Any]:
+    if hasattr(embed, "to_dict") and callable(embed.to_dict):
+        return dict(embed.to_dict())
+    raise TypeError(f"Unsupported embed object: {type(embed).__name__}")
+
+
+def view_to_preview_list(view: Any) -> list[dict[str, Any]]:
+    buttons: list[dict[str, Any]] = []
+    for child in getattr(view, "children", []) or []:
+        style = getattr(child, "style", None)
+        style_name = getattr(style, "name", str(style)) if style is not None else ""
+        buttons.append(
+            {
+                "label": str(getattr(child, "label", "") or ""),
+                "emoji": str(getattr(child, "emoji", "") or ""),
+                "style": style_name,
+                "custom_id": str(getattr(child, "custom_id", "") or ""),
+            }
+        )
+    return buttons
+
+
 def _sanitize_audit_value(val: Any) -> Any:
     if isinstance(val, dict):
         return {
@@ -581,6 +715,8 @@ def resolve_request_profile(
         _coerce_bool(wh_media.get("is4k")),
         _coerce_bool(wh_media.get("is4K")),
         _coerce_bool(r_media.get("is4k")),
+        _coerce_bool(wh.get("is4k")),
+        _coerce_bool(wh.get("is4K")),
     ]
     explicit_4k = next((flag for flag in explicit_flags if flag is not None), None)
 
@@ -649,85 +785,141 @@ def _sab_slot_matches(filename: str, title: str, media_type: str, year: str = ""
     return nxt in ("2160p", "1080p", "720p", "4k", "uhd", "remux", "bluray", "web", "webdl", "webrip")
 
 
-def build_request_view(request_id: int, media_type: str, seasons: list[int]) -> discord.ui.View:
-    view = discord.ui.View(timeout=None)
-    view.add_item(
-        discord.ui.Button(
-            label="Approve",
-            emoji="✅",
-            style=discord.ButtonStyle.success,
-            custom_id=f"seerr:approve:{request_id}",
-        )
-    )
+_BUTTON_STYLE_MAP = {
+    "success": discord.ButtonStyle.success,
+    "primary": discord.ButtonStyle.primary,
+    "secondary": discord.ButtonStyle.secondary,
+    "danger": discord.ButtonStyle.danger,
+}
+
+
+def request_button_specs(request_id: int, media_type: str, seasons: list[int]) -> list[dict[str, str]]:
+    """Pure-data button specs for Seerr approval cards (safe outside any asyncio event loop)."""
+    specs: list[dict[str, str]] = [
+        {
+            "label": "Approve",
+            "emoji": "✅",
+            "style": "success",
+            "custom_id": f"seerr:approve:{request_id}",
+        }
+    ]
     if media_type == "tv" and len(seasons) >= 2:
         first_season = min(seasons)
+        specs.append(
+            {
+                "label": f"Season {first_season} Only",
+                "emoji": "1️⃣",
+                "style": "primary",
+                "custom_id": f"seerr:s1:{request_id}:{first_season}",
+            }
+        )
+    specs.extend(
+        [
+            {
+                "label": "Deny",
+                "emoji": "❌",
+                "style": "secondary",
+                "custom_id": f"seerr:decline:{request_id}",
+            },
+            {
+                "label": "Deny & Block",
+                "emoji": "🚫",
+                "style": "danger",
+                "custom_id": f"seerr:block:{request_id}",
+            },
+        ]
+    )
+    return specs
+
+
+def stale_button_specs(media_id: int) -> list[dict[str, str]]:
+    """Pure-data button specs for unwatched Keep/Purge review cards (safe outside any asyncio event loop)."""
+    return [
+        {
+            "label": "Keep",
+            "emoji": "✅",
+            "style": "success",
+            "custom_id": f"audit:keep:{media_id}",
+        },
+        {
+            "label": "Purge",
+            "emoji": "🗑️",
+            "style": "danger",
+            "custom_id": f"audit:purge_ask:{media_id}",
+        },
+    ]
+
+
+def purge_confirm_button_specs(media_id: int) -> list[dict[str, str]]:
+    """Pure-data button specs for 2-step purge confirmation cards."""
+    return [
+        {
+            "label": "Confirm Purge & Blocklist",
+            "emoji": "⚠️",
+            "style": "danger",
+            "custom_id": f"audit:purge_confirm:{media_id}",
+        },
+        {
+            "label": "Cancel",
+            "emoji": "↩️",
+            "style": "secondary",
+            "custom_id": f"audit:purge_cancel:{media_id}",
+        },
+    ]
+
+
+def _build_view_from_specs(specs: list[dict[str, str]]) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    for spec in specs:
         view.add_item(
             discord.ui.Button(
-                label=f"Season {first_season} Only",
-                emoji="1️⃣",
-                style=discord.ButtonStyle.primary,
-                custom_id=f"seerr:s1:{request_id}:{first_season}",
+                label=spec["label"],
+                emoji=spec["emoji"],
+                style=_BUTTON_STYLE_MAP[spec["style"]],
+                custom_id=spec["custom_id"],
             )
         )
-    view.add_item(
-        discord.ui.Button(
-            label="Deny",
-            emoji="❌",
-            style=discord.ButtonStyle.secondary,
-            custom_id=f"seerr:decline:{request_id}",
-        )
-    )
-    view.add_item(
-        discord.ui.Button(
-            label="Deny & Block",
-            emoji="🚫",
-            style=discord.ButtonStyle.danger,
-            custom_id=f"seerr:block:{request_id}",
-        )
-    )
     return view
+
+
+def build_request_view(request_id: int, media_type: str, seasons: list[int]) -> discord.ui.View:
+    return _build_view_from_specs(request_button_specs(request_id, media_type, seasons))
 
 
 def build_stale_view(media_id: int) -> discord.ui.View:
-    view = discord.ui.View(timeout=None)
-    view.add_item(
-        discord.ui.Button(
-            label="Keep",
-            emoji="✅",
-            style=discord.ButtonStyle.success,
-            custom_id=f"audit:keep:{media_id}",
-        )
-    )
-    view.add_item(
-        discord.ui.Button(
-            label="Purge",
-            emoji="🗑️",
-            style=discord.ButtonStyle.danger,
-            custom_id=f"audit:purge_ask:{media_id}",
-        )
-    )
-    return view
+    return _build_view_from_specs(stale_button_specs(media_id))
 
 
 def build_purge_confirm_view(media_id: int) -> discord.ui.View:
-    view = discord.ui.View(timeout=None)
-    view.add_item(
-        discord.ui.Button(
-            label="Confirm Purge & Blocklist",
-            emoji="⚠️",
-            style=discord.ButtonStyle.danger,
-            custom_id=f"audit:purge_confirm:{media_id}",
-        )
-    )
-    view.add_item(
-        discord.ui.Button(
-            label="Cancel",
-            emoji="↩️",
-            style=discord.ButtonStyle.secondary,
-            custom_id=f"audit:purge_cancel:{media_id}",
-        )
-    )
-    return view
+    return _build_view_from_specs(purge_confirm_button_specs(media_id))
+
+
+def _clamp_field_value(value: str, limit: int = 1024) -> str:
+    s = str(value or "").strip()
+    if not s:
+        return "—"
+    if len(s) <= limit:
+        return s
+    return s[: max(1, limit - 3)] + "..."
+
+
+def _sanitize_poster_url(poster_path: Any) -> str | None:
+    if not isinstance(poster_path, str):
+        return None
+    p_clean = poster_path.strip()
+    if not p_clean or re.search(r"[\s\x00-\x1f\x7f]", p_clean):
+        return None
+    low = p_clean.lower()
+    if low.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlsplit(p_clean)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return p_clean
+        return None
+    if p_clean.startswith("/") and not p_clean.startswith("//") and len(p_clean) > 1:
+        if ".." in p_clean.split("/"):
+            return None
+        return f"https://image.tmdb.org/t/p/w300{p_clean}"
+    return None
 
 
 def build_request_embed(
@@ -750,7 +942,10 @@ def build_request_embed(
     display_title = f"{title} ({year})" if year else title
     kind_label = "TV Show" if media_type == "tv" else "Movie"
     tier_prefix = "[4K UHD] " if is_4k else ""
-    url = f"{SEERR_PUBLIC_URL}/{media_type}/{tmdb_id}" if (SEERR_PUBLIC_URL and tmdb_id) else None
+    valid_tmdb_id = (
+        tmdb_id if (isinstance(tmdb_id, int) and not isinstance(tmdb_id, bool) and tmdb_id > 0) else None
+    )
+    url = f"{SEERR_PUBLIC_URL}/{media_type}/{valid_tmdb_id}" if (SEERR_PUBLIC_URL and valid_tmdb_id) else None
 
     embed = discord.Embed(
         title=f"📥 {tier_prefix}New {kind_label} Request: {display_title}"[:256],
@@ -759,26 +954,25 @@ def build_request_embed(
         url=url,
         timestamp=dt.datetime.now(dt.timezone.utc),
     )
-    embed.add_field(name="Requested By", value=requester or "unknown", inline=True)
-    embed.add_field(name="Request ID", value=f"`#{request_id}`", inline=True)
+    embed.add_field(name="Requested By", value=_clamp_field_value(requester or "unknown"), inline=True)
+    embed.add_field(name="Request ID", value=_clamp_field_value(f"`#{request_id}`"), inline=True)
     profile_label = "4K UHD" if is_4k else "Standard (HD)"
     if profile_name:
         profile_label = f"{profile_label} ({profile_name})"
     elif profile_id is not None:
         profile_label = f"{profile_label} (profile #{profile_id})"
-    embed.add_field(name="Quality Profile", value=profile_label, inline=True)
+    embed.add_field(name="Quality Profile", value=_clamp_field_value(profile_label), inline=True)
     if root_folder:
-        embed.add_field(name="Root Folder", value=f"`{root_folder}`", inline=False)
+        rf_clean = root_folder if len(root_folder) <= 1022 else (root_folder[:1019] + "...")
+        embed.add_field(name="Root Folder", value=f"`{rf_clean}`", inline=False)
     if media_type == "tv":
         req_str = ", ".join(str(s) for s in requested_seasons) if requested_seasons else "All / unspecified"
         total_str = f" (of {total_seasons} total)" if total_seasons else ""
         warn = " ⚠️ **Multi-season**" if len(requested_seasons) >= 2 else ""
-        embed.add_field(name="Seasons", value=f"{req_str}{total_str}{warn}", inline=False)
-    if poster_path:
-        if poster_path.startswith("http"):
-            embed.set_thumbnail(url=poster_path)
-        else:
-            embed.set_thumbnail(url=f"https://image.tmdb.org/t/p/w300{poster_path}")
+        embed.add_field(name="Seasons", value=_clamp_field_value(f"{req_str}{total_str}{warn}"), inline=False)
+    safe_poster = _sanitize_poster_url(poster_path)
+    if safe_poster:
+        embed.set_thumbnail(url=safe_poster)
     embed.set_footer(text=f"Seerr Approver v{VERSION} • Owner action required")
     return embed
 
@@ -788,13 +982,13 @@ def build_stale_embed(item: dict[str, Any]) -> discord.Embed:
     year = str(item.get("year") or "")
     display_title = f"{title} ({year})" if year else title
     media_id = int(item["media_id"])
-    size_gb = float(item.get("size_gb") or 0.0)
-    days_avail = float(item.get("days_available") or 0.0)
-    plays = int(item.get("total_plays") or 0)
-    req_plays = int(item.get("requester_plays") or 0)
+    size_gb = _safe_nonneg_float(item.get("size_gb"), 0.0)
+    days_avail = _safe_nonneg_float(item.get("days_available"), 0.0)
+    plays = _safe_nonneg_int(item.get("total_plays"), 0)
+    req_plays = _safe_nonneg_int(item.get("requester_plays"), 0)
+    warn_days = _safe_nonneg_int(item.get("warn_days"), WARN_DAYS) or WARN_DAYS
+    purge_days = _safe_nonneg_int(item.get("purge_days"), PURGE_DAYS) or PURGE_DAYS
     requester = str(item.get("requester") or "unknown")
-    warn_days = int(item.get("warn_days") or WARN_DAYS)
-    purge_days = int(item.get("purge_days") or PURGE_DAYS)
     warned = str(item.get("warned_at") or item.get("warned_30d_at") or item.get("user_notified_at") or "").strip()[:10] or "—"
     mtype = str(item.get("media_type") or "media").upper()
 
@@ -807,12 +1001,12 @@ def build_stale_embed(item: dict[str, Any]) -> discord.Embed:
         color=0xE67E22,
         timestamp=dt.datetime.now(dt.timezone.utc),
     )
-    embed.add_field(name="Type / ID", value=f"{mtype} (`media:{media_id}`)", inline=True)
+    embed.add_field(name="Type / ID", value=_clamp_field_value(f"{mtype} (`media:{media_id}`)"), inline=True)
     embed.add_field(name="Disk Size", value=f"**{size_gb:.2f} GB**", inline=True)
     embed.add_field(name="Days Available", value=f"{days_avail:.0f} days", inline=True)
-    embed.add_field(name="Requester", value=requester, inline=True)
+    embed.add_field(name="Requester", value=_clamp_field_value(requester), inline=True)
     embed.add_field(name="Plays (Req / All)", value=f"{req_plays} / {plays}", inline=True)
-    embed.add_field(name=f"{warn_days}-Day Alert", value=warned, inline=True)
+    embed.add_field(name=f"{warn_days}-Day Alert"[:256], value=_clamp_field_value(warned), inline=True)
     embed.set_footer(text="Seerr Watch Auditor • Keep or Purge")
     return embed
 
@@ -824,7 +1018,7 @@ def build_warn_embeds(
     grace_days: int,
     manual_notice: bool = False,
 ) -> list[discord.Embed]:
-    total_gb = sum(float(x.get("size_gb") or 0.0) for x in items)
+    total_gb = sum(_safe_nonneg_float(x.get("size_gb"), 0.0) for x in items)
     chunk_size = 15
     chunks = [items[i : i + chunk_size] for i in range(0, len(items), chunk_size)]
     embeds: list[discord.Embed] = []
@@ -858,11 +1052,11 @@ def build_warn_embeds(
             y = str(it.get("year") or "")
             disp = f"{t} ({y})" if y else t
             mtype = str(it.get("media_type") or "media").upper()
-            size_gb = float(it.get("size_gb") or 0.0)
-            days_avail = float(it.get("days_available") or 0.0)
+            size_gb = _safe_nonneg_float(it.get("size_gb"), 0.0)
+            days_avail = _safe_nonneg_float(it.get("days_available"), 0.0)
             requester = str(it.get("requester") or "unknown")
-            req_plays = int(it.get("requester_plays") or 0)
-            plays = int(it.get("total_plays") or 0)
+            req_plays = _safe_nonneg_int(it.get("requester_plays"), 0)
+            plays = _safe_nonneg_int(it.get("total_plays"), 0)
             lines.append(
                 f"• `media:{mid}` **{disp}** ({mtype}) — **{size_gb:.2f} GB** • req by `{requester}` • {days_avail:.0f}d avail • {req_plays}/{plays} plays"
             )
@@ -886,6 +1080,7 @@ class SeerrApproverBot(discord.Client):
         *,
         dedup_cache: WebhookDedupCache | None = None,
         audit_logger: AuditLogger | None = None,
+        clock: Any = None,
     ) -> None:
         super().__init__(intents=discord.Intents.none())
         self.tree = app_commands.CommandTree(self)
@@ -894,13 +1089,21 @@ class SeerrApproverBot(discord.Client):
         self.state_lock = asyncio.Lock()
         self.dedup_lock = asyncio.Lock()
         self._seerr_admin_user_id: int | None = None
-        self._started_monotonic = time.monotonic()
+        self._clock = clock or time.monotonic
+        self._started_monotonic = float(self._clock())
+        self._metrics: dict[str, int] = {
+            "webhooks_received": 0,
+            "webhooks_deduped": 0,
+            "routed_4k": 0,
+            "routed_standard": 0,
+        }
         self.dedup_cache = (
             dedup_cache
             if dedup_cache is not None
             else WebhookDedupCache(
                 ttl_seconds=WEBHOOK_DEDUP_TTL_SECONDS,
                 max_entries=WEBHOOK_DEDUP_MAX_ENTRIES,
+                clock=self._clock,
             )
         )
         default_audit_path = Path(AUDIT_LOG_PATH) if AUDIT_LOG_PATH else (AUDITOR_DATA_DIR / "approver_audit.jsonl")
@@ -1415,6 +1618,10 @@ class SeerrApproverBot(discord.Client):
         )
         view = build_request_view(int(info["request_id"]), str(info["media_type"]), list(info.get("seasons") or []))
         msg = await target.send(embed=embed, view=view)
+        if bool(info.get("is_4k", False)):
+            self._metrics["routed_4k"] += 1
+        else:
+            self._metrics["routed_standard"] += 1
         self.audit_log.record(
             "request_posted",
             request_id=int(info["request_id"]),
@@ -1836,9 +2043,13 @@ class SeerrApproverBot(discord.Client):
             "ok": ready,
             "discord_ready": ready,
             "version": VERSION,
-            "uptime_seconds": round(max(0.0, time.monotonic() - self._started_monotonic), 2),
+            "uptime_seconds": round(max(0.0, float(self._clock()) - self._started_monotonic), 2),
             "dedup_cache_size": len(self.dedup_cache),
             "audit_log_enabled": self.audit_log.path is not None,
+            "webhooks_received": int(self._metrics["webhooks_received"]),
+            "webhooks_deduped": int(self._metrics["webhooks_deduped"]),
+            "routed_4k": int(self._metrics["routed_4k"]),
+            "routed_standard": int(self._metrics["routed_standard"]),
         }
 
     async def _http_health(self, _request: web.Request) -> web.Response:
@@ -1857,23 +2068,33 @@ class SeerrApproverBot(discord.Client):
         payload, err = await self._parse_json_object(request, endpoint)
         if err is not None or payload is None:
             return err  # type: ignore[return-value]
-        ntype = str(payload.get("notification_type") or "").strip()
+        self._metrics["webhooks_received"] += 1
+        raw_ntype = payload.get("notification_type")
+        if raw_ntype is not None and not isinstance(raw_ntype, str):
+            self.audit_log.record("webhook_invalid", endpoint=endpoint, outcome="invalid_notification_type")
+            return web.json_response({"error": "notification_type must be a string"}, status=400)
+        ntype = (raw_ntype or "").strip()
         log.info("Received Seerr webhook notification_type=%s", ntype)
         if ntype == "TEST_NOTIFICATION":
             self.audit_log.record("webhook_received", endpoint=endpoint, notification_type=ntype, outcome="test")
             return web.json_response({"ok": True, "test": True})
         if ntype == "MEDIA_PENDING":
-            req_obj = payload.get("request") if isinstance(payload.get("request"), dict) else {}
+            raw_req = payload.get("request")
+            if raw_req is not None and not isinstance(raw_req, dict):
+                self.audit_log.record("webhook_invalid", endpoint=endpoint, notification_type=ntype, outcome="invalid_request_object")
+                return web.json_response({"error": "request must be an object"}, status=400)
+            req_obj = raw_req if isinstance(raw_req, dict) else {}
             req_id = _coerce_int(req_obj.get("request_id"))
             if req_id is None:
                 req_id = _coerce_int(req_obj.get("id"))
             if req_id is None or req_id <= 0:
                 self.audit_log.record("webhook_invalid", endpoint=endpoint, notification_type=ntype, outcome="missing_request_id")
                 return web.json_response({"error": "missing request_id"}, status=400)
-            dedup_key = f"seerr:{ntype}:{req_id}"
+            dedup_key = compute_seerr_dedup_key(ntype, req_id)
             async with self.dedup_lock:
                 cached = self.dedup_cache.get(dedup_key)
                 if cached is not None:
+                    self._metrics["webhooks_deduped"] += 1
                     self.audit_log.record(
                         "webhook_deduplicated",
                         endpoint=endpoint,
@@ -1922,14 +2143,23 @@ class SeerrApproverBot(discord.Client):
         item, err = await self._parse_json_object(request, "/webhook/stale")
         if err is not None or item is None:
             return err  # type: ignore[return-value]
+        self._metrics["webhooks_received"] += 1
         media_id = _coerce_int(item.get("media_id"))
         if media_id is None or media_id <= 0:
             self.audit_log.record("webhook_invalid", endpoint="/webhook/stale", outcome="missing_media_id")
             return web.json_response({"error": "missing media_id"}, status=400)
-        dedup_key = f"stale:{media_id}"
+        for day_field in ("warn_days", "purge_days"):
+            raw_d = item.get(day_field)
+            if raw_d is not None and raw_d != "":
+                parsed_d = _coerce_int(raw_d)
+                if parsed_d is None or parsed_d <= 0:
+                    self.audit_log.record("webhook_invalid", endpoint="/webhook/stale", outcome=f"invalid_{day_field}")
+                    return web.json_response({"error": f"{day_field} must be a positive integer"}, status=400)
+        dedup_key = compute_stale_dedup_key(media_id)
         async with self.dedup_lock:
             cached = self.dedup_cache.get(dedup_key)
             if cached is not None:
+                self._metrics["webhooks_deduped"] += 1
                 self.audit_log.record(
                     "webhook_deduplicated",
                     endpoint="/webhook/stale",
@@ -1959,46 +2189,21 @@ class SeerrApproverBot(discord.Client):
         payload, err = await self._parse_json_object(request, "/webhook/warn")
         if err is not None or payload is None:
             return err  # type: ignore[return-value]
-        items = payload.get("items")
-        if not isinstance(items, list) or not items:
-            self.audit_log.record("webhook_invalid", endpoint="/webhook/warn", outcome="missing_items")
-            return web.json_response({"error": "missing items"}, status=400)
-        valid_items: list[dict[str, Any]] = []
-        for it in items:
-            if not isinstance(it, dict):
-                self.audit_log.record("webhook_invalid", endpoint="/webhook/warn", outcome="invalid_item")
-                return web.json_response({"error": "every item must be an object with positive integer media_id"}, status=400)
-            mid = _coerce_int(it.get("media_id"))
-            if mid is None or mid <= 0:
-                self.audit_log.record("webhook_invalid", endpoint="/webhook/warn", outcome="invalid_media_id")
-                return web.json_response({"error": "every item must have a positive integer media_id"}, status=400)
-            valid_items.append(it)
-
-        def _parse_pos_day(raw_val: Any, default_val: int, field_name: str) -> tuple[int | None, web.Response | None]:
-            if raw_val is None or raw_val == "":
-                return max(1, int(default_val)), None
-            parsed = _coerce_int(raw_val)
-            if parsed is None or parsed <= 0:
-                self.audit_log.record("webhook_invalid", endpoint="/webhook/warn", outcome=f"invalid_{field_name}")
-                return None, web.json_response({"error": f"{field_name} must be a positive integer"}, status=400)
-            return parsed, None
-
-        warn_days, err_w = _parse_pos_day(payload.get("warn_days"), WARN_DAYS, "warn_days")
-        if err_w is not None or warn_days is None:
-            return err_w  # type: ignore[return-value]
-        purge_days, err_p = _parse_pos_day(payload.get("purge_days"), PURGE_DAYS, "purge_days")
-        if err_p is not None or purge_days is None:
-            return err_p  # type: ignore[return-value]
-        grace_days, err_g = _parse_pos_day(payload.get("grace_days"), max(1, purge_days - warn_days), "grace_days")
-        if err_g is not None or grace_days is None:
-            return err_g  # type: ignore[return-value]
-        manual_notice = bool(_coerce_bool(payload.get("manual_notice")))
-        ids_sig = ",".join(str(x) for x in sorted(int(it["media_id"]) for it in valid_items))
-        digest_hash = hashlib.sha256(f"{manual_notice}:{warn_days}:{purge_days}:{ids_sig}".encode("utf-8")).hexdigest()[:16]
-        dedup_key = f"warn:{digest_hash}"
+        self._metrics["webhooks_received"] += 1
+        validated, err_code, err_msg = validate_warn_payload(payload)
+        if err_code is not None or validated is None:
+            self.audit_log.record("webhook_invalid", endpoint="/webhook/warn", outcome=err_code)
+            return web.json_response({"error": err_msg or "invalid payload"}, status=400)
+        valid_items = validated["items"]
+        warn_days = validated["warn_days"]
+        purge_days = validated["purge_days"]
+        grace_days = validated["grace_days"]
+        manual_notice = validated["manual_notice"]
+        dedup_key = validated["dedup_key"]
         async with self.dedup_lock:
             cached = self.dedup_cache.get(dedup_key)
             if cached is not None:
+                self._metrics["webhooks_deduped"] += 1
                 self.audit_log.record(
                     "webhook_deduplicated",
                     endpoint="/webhook/warn",
@@ -2030,6 +2235,310 @@ class SeerrApproverBot(discord.Client):
         return web.json_response({"ok": True, "posted": len(valid_items), "message_id": str(msg.id)})
 
 
+REPLAY_ENDPOINTS = ("/webhook", "/webhook/seerr", "/webhook/stale", "/webhook/warn")
+_REPLAY_MAX_BYTES = 2 * 1024 * 1024
+_TITLE_YEAR_RE = re.compile(r"^(.*?)\s*\(((?:19|20)\d{2})\)\s*$")
+
+
+def _extract_seasons_from_webhook(payload: dict[str, Any], req_obj: dict[str, Any]) -> list[int]:
+    seasons: set[int] = set()
+    raw_seasons = req_obj.get("seasons")
+    if isinstance(raw_seasons, list):
+        for s in raw_seasons:
+            if isinstance(s, dict):
+                num = _coerce_int(s.get("seasonNumber"))
+            else:
+                num = _coerce_int(s)
+            if num is not None and num > 0:
+                seasons.add(num)
+    elif isinstance(raw_seasons, str):
+        for tok in re.findall(r"\d+", raw_seasons):
+            val = int(tok)
+            if val > 0:
+                seasons.add(val)
+
+    raw_extra = payload.get("extra")
+    if isinstance(raw_extra, list):
+        for extra in raw_extra:
+            if not isinstance(extra, dict):
+                continue
+            name = str(extra.get("name") or "").strip().lower()
+            if "season" in name:
+                val_str = str(extra.get("value") or "")
+                for tok in re.findall(r"\d+", val_str):
+                    val = int(tok)
+                    if val > 0:
+                        seasons.add(val)
+    return sorted(seasons)
+
+
+def simulate_webhook_replay(
+    payload: Any,
+    endpoint: str = "/webhook/seerr",
+) -> dict[str, Any]:
+    """Offline webhook parser, router, dedup-key generator, and Discord embed simulator (zero network calls)."""
+    norm_ep = (endpoint or "/webhook/seerr").strip()
+    if norm_ep not in REPLAY_ENDPOINTS:
+        raise ValueError(f"Unsupported endpoint {endpoint!r}; expected one of: {', '.join(REPLAY_ENDPOINTS)}")
+    if not isinstance(payload, dict):
+        raise ValueError("Webhook payload must be a JSON object")
+
+    if norm_ep in ("/webhook", "/webhook/seerr"):
+        raw_ntype = payload.get("notification_type")
+        if raw_ntype is not None and not isinstance(raw_ntype, str):
+            raise ValueError("notification_type must be a string")
+        ntype = (raw_ntype or "").strip()
+        if ntype == "TEST_NOTIFICATION":
+            return {
+                "ok": True,
+                "version": VERSION,
+                "offline": True,
+                "endpoint": norm_ep,
+                "notification_type": ntype,
+                "action": "test_notification",
+                "dedup_key": None,
+                "routing": None,
+                "embeds": [],
+                "buttons": [],
+            }
+        if ntype != "MEDIA_PENDING":
+            return {
+                "ok": True,
+                "version": VERSION,
+                "offline": True,
+                "endpoint": norm_ep,
+                "notification_type": ntype,
+                "action": "ignored",
+                "ignored": ntype,
+                "dedup_key": None,
+                "routing": None,
+                "embeds": [],
+                "buttons": [],
+            }
+
+        raw_req = payload.get("request")
+        if raw_req is not None and not isinstance(raw_req, dict):
+            raise ValueError("request must be a JSON object")
+        req_obj = raw_req if isinstance(raw_req, dict) else {}
+        raw_media = payload.get("media")
+        if raw_media is not None and not isinstance(raw_media, dict):
+            raise ValueError("media must be a JSON object")
+        media_obj = raw_media if isinstance(raw_media, dict) else {}
+
+        req_id = _coerce_int(req_obj.get("request_id"))
+        if req_id is None:
+            req_id = _coerce_int(req_obj.get("id"))
+        if req_id is None or req_id <= 0:
+            raise ValueError("missing or invalid positive integer request_id")
+
+        raw_mtype = str(
+            media_obj.get("media_type")
+            or media_obj.get("mediaType")
+            or req_obj.get("type")
+            or payload.get("media_type")
+            or "movie"
+        ).strip().lower()
+        mtype = "tv" if raw_mtype in ("tv", "series", "show") else "movie"
+
+        tmdb_id = _coerce_int(media_obj.get("tmdbId"))
+        if tmdb_id is None:
+            tmdb_id = _coerce_int(media_obj.get("tmdb_id"))
+        if tmdb_id is not None and tmdb_id <= 0:
+            tmdb_id = None
+
+        raw_title = str(
+            payload.get("title")
+            or media_obj.get("title")
+            or media_obj.get("name")
+            or payload.get("subject")
+            or ""
+        ).strip()
+        year = str(payload.get("year") or media_obj.get("year") or "").strip()
+        if not year and raw_title:
+            m_yr = _TITLE_YEAR_RE.match(raw_title)
+            if m_yr:
+                raw_title = m_yr.group(1).strip()
+                year = m_yr.group(2)
+        title = raw_title or f"{mtype.upper()} #{tmdb_id or req_id}"
+
+        req_by = req_obj.get("requestedBy") if isinstance(req_obj.get("requestedBy"), dict) else {}
+        requester = str(
+            req_obj.get("requestedBy_username")
+            or req_obj.get("requestedBy_email")
+            or req_obj.get("requester")
+            or req_by.get("plexUsername")
+            or req_by.get("displayName")
+            or req_by.get("username")
+            or req_by.get("email")
+            or payload.get("requestedBy_username")
+            or "unknown"
+        ).strip() or "unknown"
+
+        overview = str(payload.get("message") or payload.get("overview") or media_obj.get("overview") or "").strip()
+        poster_path = str(payload.get("image") or media_obj.get("posterPath") or media_obj.get("poster_path") or "").strip() or None
+        seasons = _extract_seasons_from_webhook(payload, req_obj) if mtype == "tv" else []
+        total_seasons = _coerce_int(media_obj.get("numberOfSeasons"))
+        if total_seasons is None:
+            total_seasons = _coerce_int(payload.get("total_seasons"))
+
+        prof = resolve_request_profile(req_data={}, webhook_payload=payload)
+        dedup_key = compute_seerr_dedup_key(ntype, req_id)
+        embed = build_request_embed(
+            request_id=req_id,
+            media_type=mtype,
+            title=title,
+            year=year,
+            requester=requester,
+            overview=overview,
+            poster_path=poster_path,
+            requested_seasons=seasons,
+            total_seasons=total_seasons,
+            tmdb_id=tmdb_id,
+            is_4k=bool(prof["is_4k"]),
+            profile_id=prof["profile_id"],
+            profile_name=str(prof["profile_name"] or ""),
+            root_folder=str(prof["root_folder"] or ""),
+        )
+        buttons = request_button_specs(req_id, mtype, seasons)
+        channel_slot = "4k" if (prof["is_4k"] and DISCORD_4K_CHANNEL_ID > 0) else "standard"
+        return {
+            "ok": True,
+            "version": VERSION,
+            "offline": True,
+            "endpoint": norm_ep,
+            "notification_type": ntype,
+            "action": "post_pending_request",
+            "request_id": req_id,
+            "media_type": mtype,
+            "title": title,
+            "year": year,
+            "requester": requester,
+            "seasons": seasons,
+            "dedup_key": dedup_key,
+            "routing": {
+                **prof,
+                "channel_slot": channel_slot,
+            },
+            "embeds": [embed_to_dict(embed)],
+            "buttons": buttons,
+        }
+
+    if norm_ep == "/webhook/stale":
+        media_id = _coerce_int(payload.get("media_id"))
+        if media_id is None or media_id <= 0:
+            raise ValueError("missing or invalid positive integer media_id")
+        for day_field in ("warn_days", "purge_days"):
+            raw_d = payload.get(day_field)
+            if raw_d is not None and raw_d != "":
+                parsed_d = _coerce_int(raw_d)
+                if parsed_d is None or parsed_d <= 0:
+                    raise ValueError(f"{day_field} must be a positive integer")
+        norm_item = dict(payload)
+        norm_item["media_id"] = media_id
+        dedup_key = compute_stale_dedup_key(media_id)
+        embed = build_stale_embed(norm_item)
+        buttons = stale_button_specs(media_id)
+        return {
+            "ok": True,
+            "version": VERSION,
+            "offline": True,
+            "endpoint": norm_ep,
+            "action": "post_stale_item",
+            "media_id": media_id,
+            "dedup_key": dedup_key,
+            "routing": {
+                "target_channel_id": DISCORD_CHANNEL_ID,
+                "channel_slot": "standard",
+            },
+            "embeds": [embed_to_dict(embed)],
+            "buttons": buttons,
+        }
+
+    # /webhook/warn
+    validated, err_code, err_msg = validate_warn_payload(payload)
+    if err_code is not None or validated is None:
+        raise ValueError(err_msg or "invalid warn payload")
+    embeds = build_warn_embeds(
+        validated["items"],
+        validated["warn_days"],
+        validated["purge_days"],
+        validated["grace_days"],
+        manual_notice=validated["manual_notice"],
+    )
+    return {
+        "ok": True,
+        "version": VERSION,
+        "offline": True,
+        "endpoint": norm_ep,
+        "action": "post_warn_digest",
+        "item_count": len(validated["items"]),
+        "warn_days": validated["warn_days"],
+        "purge_days": validated["purge_days"],
+        "grace_days": validated["grace_days"],
+        "manual_notice": validated["manual_notice"],
+        "dedup_key": validated["dedup_key"],
+        "routing": {
+            "target_channel_id": DISCORD_CHANNEL_ID,
+            "channel_slot": "standard",
+        },
+        "embeds": [embed_to_dict(e) for e in embeds],
+        "buttons": [],
+    }
+
+
+def _load_replay_payload(source: str) -> Any:
+    if source == "-":
+        stdin_buf = getattr(sys.stdin, "buffer", None)
+        if stdin_buf is not None:
+            raw_bytes = stdin_buf.read(_REPLAY_MAX_BYTES + 1)
+            if len(raw_bytes) > _REPLAY_MAX_BYTES:
+                raise ValueError(f"Stdin payload exceeds {_REPLAY_MAX_BYTES} bytes")
+            raw = raw_bytes.decode("utf-8")
+        else:
+            raw = sys.stdin.read(_REPLAY_MAX_BYTES + 1)
+            if len(raw.encode("utf-8", errors="replace")) > _REPLAY_MAX_BYTES:
+                raise ValueError(f"Stdin payload exceeds {_REPLAY_MAX_BYTES} bytes")
+    else:
+        p = Path(source)
+        if not p.is_file():
+            raise ValueError(f"Webhook payload file not found: {source}")
+        size = p.stat().st_size
+        if size > _REPLAY_MAX_BYTES:
+            raise ValueError(f"Webhook payload file exceeds {_REPLAY_MAX_BYTES} bytes: {source}")
+        raw = p.read_text(encoding="utf-8")
+    if not raw.strip():
+        raise ValueError("Webhook payload is empty")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON payload: {exc}") from exc
+
+
+def format_replay_report(result: dict[str, Any]) -> str:
+    lines = [
+        f"=== Seerr Discord Approver Offline Webhook Replay (v{result.get('version', VERSION)}) ===",
+        f"Endpoint : {result.get('endpoint')}",
+        f"Action   : {result.get('action')}",
+        f"Dedup Key: {result.get('dedup_key') or '(none)'}",
+    ]
+    routing = result.get("routing")
+    if isinstance(routing, dict):
+        tier = routing.get("profile_tier")
+        tier_str = f" | tier={tier}" if tier else ""
+        ch_id = routing.get("target_channel_id")
+        ch_slot = routing.get("channel_slot", "standard")
+        lines.append(f"Routing  : channel_slot={ch_slot} (channel_id={ch_id}){tier_str}")
+    buttons = result.get("buttons") or []
+    if buttons:
+        btn_str = ", ".join(f"{b['label']} [{b['custom_id']}]" for b in buttons)
+        lines.append(f"Buttons  : {btn_str}")
+    embeds = result.get("embeds") or []
+    lines.append(f"Embeds   : {len(embeds)}")
+    if embeds:
+        lines.append(json.dumps(embeds, indent=2))
+    return "\n".join(lines)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="seerr-discord-approver",
@@ -2041,11 +2550,64 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Validate required environment configuration and exit without connecting to Discord",
     )
+    parser.add_argument(
+        "--replay-webhook",
+        metavar="JSON_FILE|-",
+        default=None,
+        help="Offline webhook simulator: parse payload from JSON file (or '-' for stdin), resolve routing & dedup key, and render Discord embed preview with zero network calls",
+    )
+    parser.add_argument(
+        "--endpoint",
+        choices=REPLAY_ENDPOINTS,
+        default=None,
+        help="Target webhook endpoint for --replay-webhook (default: /webhook/seerr)",
+    )
+    parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit pure JSON output for --replay-webhook",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.replay_webhook is not None and args.check_config:
+        parser.error("--replay-webhook cannot be combined with --check-config.")
+    if args.endpoint is not None and args.replay_webhook is None:
+        parser.error("--endpoint requires --replay-webhook.")
+
+    if args.replay_webhook is not None:
+        endpoint = args.endpoint or "/webhook/seerr"
+        try:
+            payload = _load_replay_payload(args.replay_webhook)
+            result = simulate_webhook_replay(payload, endpoint=endpoint)
+        except (ValueError, OSError, UnicodeDecodeError) as exc:
+            if args.json_output:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "version": VERSION,
+                            "offline": True,
+                            "endpoint": endpoint,
+                            "error": str(exc),
+                        },
+                        indent=2,
+                    ),
+                    flush=True,
+                )
+            else:
+                print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+            raise SystemExit(2)
+        if args.json_output:
+            print(json.dumps(result, indent=2), flush=True)
+        else:
+            print(format_replay_report(result), flush=True)
+        return
+
     missing = [
         name
         for name, ok in (
