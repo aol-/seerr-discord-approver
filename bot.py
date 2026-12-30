@@ -3,10 +3,12 @@ Seerr Discord Approver (GPL-3.0-or-later)
 
 Lightweight Discord Gateway bot + internal aiohttp webhook receiver for:
 1. Interactive Seerr request approvals (Approve / Season N Only / Deny / Deny & Block)
+   with 4K UHD vs Standard profile routing
 2. Interactive unwatched media review (Keep / 2-step Confirm Purge & Blocklist)
 3. Permanent deletion pipeline (cancels active Arr/SABnzbd downloads, deletes files with
    Radarr/Sonarr import-list exclusion, clears Seerr media, and blocklists against Plex Watchlist sync)
-4. Guild slash commands (/pending, /stale, /audit, /unblock)
+4. Webhook deduplication cache, /health & /healthz readiness endpoints, and structured JSONL audit logging
+5. Guild slash commands (/pending, /stale, /audit, /unblock)
 
 All interactive buttons are stateless (encoded in custom_id) and strictly locked
 to DISCORD_OWNER_IDS.
@@ -14,51 +16,257 @@ to DISCORD_OWNER_IDS.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import datetime as dt
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
 import sqlite3
+import time
 import urllib.parse
+from collections import OrderedDict
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Literal
 
-import aiohttp
-from aiohttp import web
-import discord
-from discord import app_commands
+try:
+    import aiohttp
+    from aiohttp import web
+    import discord
+    from discord import app_commands
+
+    _HAS_RUNTIME_DEPS = True
+except ModuleNotFoundError:  # pragma: no cover - enables CLI --help and offline unit tests
+    _HAS_RUNTIME_DEPS = False
+
+    class _FallbackTimeout:
+        def __init__(self, total: float = 20) -> None:
+            self.total = total
+
+    class _FallbackAiohttp:
+        ClientSession = Any
+        ClientTimeout = _FallbackTimeout
+
+    class _FallbackResponse:
+        def __init__(self, payload: Any, status: int = 200) -> None:
+            self.status = status
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def json(self) -> Any:
+            return self._payload
+
+    class _FallbackWeb:
+        Request = Any
+        Response = _FallbackResponse
+        AppRunner = Any
+        TCPSite = Any
+        Application = Any
+
+        @staticmethod
+        def json_response(data: Any, status: int = 200) -> _FallbackResponse:
+            return _FallbackResponse(data, status=status)
+
+    class _FallbackButtonStyle:
+        success = "success"
+        primary = "primary"
+        secondary = "secondary"
+        danger = "danger"
+
+    class _FallbackButton:
+        def __init__(self, *, label: str, emoji: str = "", style: Any = None, custom_id: str = "") -> None:
+            self.label = label
+            self.emoji = emoji
+            self.style = style
+            self.custom_id = custom_id
+
+    class _FallbackView:
+        def __init__(self, *, timeout: float | None = None) -> None:
+            self.timeout = timeout
+            self.children: list[Any] = []
+
+        def add_item(self, item: Any) -> None:
+            self.children.append(item)
+
+    class _FallbackEmbedField:
+        def __init__(self, name: str, value: str, inline: bool = True) -> None:
+            self.name = name
+            self.value = value
+            self.inline = inline
+
+    class _FallbackEmbed:
+        def __init__(
+            self,
+            *,
+            title: str | None = None,
+            description: str | None = None,
+            color: int = 0,
+            url: str | None = None,
+            timestamp: dt.datetime | None = None,
+        ) -> None:
+            self.title = title
+            self.description = description
+            self.color = color
+            self.url = url
+            self.timestamp = timestamp
+            self.fields: list[_FallbackEmbedField] = []
+            self.thumbnail_url: str | None = None
+            self.footer_text: str | None = None
+
+        def add_field(self, *, name: str, value: str, inline: bool = True) -> None:
+            self.fields.append(_FallbackEmbedField(name=name, value=value, inline=inline))
+
+        def set_thumbnail(self, *, url: str) -> None:
+            self.thumbnail_url = url
+
+        def set_footer(self, *, text: str) -> None:
+            self.footer_text = text
+
+        def copy(self) -> _FallbackEmbed:
+            dup = _FallbackEmbed(
+                title=self.title,
+                description=self.description,
+                color=self.color,
+                url=self.url,
+                timestamp=self.timestamp,
+            )
+            dup.fields = [_FallbackEmbedField(f.name, f.value, f.inline) for f in self.fields]
+            dup.thumbnail_url = self.thumbnail_url
+            dup.footer_text = self.footer_text
+            return dup
+
+    class _FallbackIntents:
+        @staticmethod
+        def none() -> object:
+            return object()
+
+    class _FallbackInteractionType:
+        component = "component"
+
+    class _FallbackClient:
+        def __init__(self, *, intents: Any = None) -> None:
+            self.intents = intents
+            self.user: Any = None
+            self._ready = False
+
+        def is_ready(self) -> bool:
+            return self._ready
+
+        def get_channel(self, _channel_id: int) -> Any:
+            return None
+
+        async def fetch_channel(self, _channel_id: int) -> Any:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    class _FallbackCommandTree:
+        def __init__(self, client: Any) -> None:
+            self.client = client
+            self.commands: dict[str, Any] = {}
+
+        def command(self, name: str, description: str = ""):
+            def _dec(fn: Any) -> Any:
+                self.commands[name] = fn
+                return fn
+
+            return _dec
+
+        def copy_global_to(self, *, guild: Any) -> None:
+            return None
+
+        async def sync(self, *, guild: Any) -> list[Any]:
+            return list(self.commands.values())
+
+    class _FallbackAppCommands:
+        CommandTree = _FallbackCommandTree
+        Range = Any
+
+        @staticmethod
+        def describe(**_kwargs: Any):
+            def _dec(fn: Any) -> Any:
+                return fn
+
+            return _dec
+
+    class _FallbackUI:
+        View = _FallbackView
+        Button = _FallbackButton
+
+    class _FallbackABC:
+        Messageable = Any
+
+    class _FallbackDiscord:
+        Client = _FallbackClient
+        Embed = _FallbackEmbed
+        Intents = _FallbackIntents
+        Interaction = Any
+        InteractionType = _FallbackInteractionType
+        Message = Any
+        ButtonStyle = _FallbackButtonStyle
+        ui = _FallbackUI
+        abc = _FallbackABC
+
+        class Object:
+            def __init__(self, id: int) -> None:
+                self.id = id
+
+    aiohttp = _FallbackAiohttp()  # type: ignore[assignment]
+    web = _FallbackWeb()  # type: ignore[assignment]
+    discord = _FallbackDiscord()  # type: ignore[assignment]
+    app_commands = _FallbackAppCommands()  # type: ignore[assignment]
+
+VERSION = "1.4.0"
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 log = logging.getLogger("seerr-discord-approver")
+audit_std_log = logging.getLogger("seerr-discord-approver.audit")
 
 
 def _env_int(name: str, default: int = 0) -> int:
     val = os.environ.get(name, "").strip()
-    return int(val) if val else default
+    if not val:
+        return default
+    try:
+        return int(val)
+    except ValueError:
+        log.warning("Invalid integer for %s=%r; using default %d", name, val, default)
+        return default
 
 
-def _parse_owner_ids() -> set[int]:
-    raw = os.environ.get("DISCORD_OWNER_IDS") or os.environ.get("DISCORD_OWNER_ID") or ""
+def _parse_int_set(raw: str) -> set[int]:
     out: set[int] = set()
-    for part in raw.split(","):
+    for part in (raw or "").split(","):
         p = part.strip()
         if p.isdigit():
             out.add(int(p))
     return out
 
 
+def _parse_owner_ids() -> set[int]:
+    raw = os.environ.get("DISCORD_OWNER_IDS") or os.environ.get("DISCORD_OWNER_ID") or ""
+    return _parse_int_set(raw)
+
+
 DISCORD_BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
 DISCORD_GUILD_ID = _env_int("DISCORD_GUILD_ID")
 DISCORD_CHANNEL_ID = _env_int("DISCORD_CHANNEL_ID")
+DISCORD_4K_CHANNEL_ID = _env_int("DISCORD_4K_CHANNEL_ID")
 OWNER_IDS = _parse_owner_ids()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 HTTP_PORT = _env_int("HTTP_PORT", 8088)
+SEERR_4K_PROFILE_IDS = _parse_int_set(os.environ.get("SEERR_4K_PROFILE_IDS", ""))
+WEBHOOK_DEDUP_TTL_SECONDS = max(0, _env_int("WEBHOOK_DEDUP_TTL_SECONDS", 300))
+WEBHOOK_DEDUP_MAX_ENTRIES = max(1, _env_int("WEBHOOK_DEDUP_MAX_ENTRIES", 1000))
+AUDIT_LOG_PATH = os.environ.get("AUDIT_LOG_PATH", "").strip()
 
 SEERR_URL = os.environ.get("SEERR_URL", "http://seerr:5055").rstrip("/")
 SEERR_PUBLIC_URL = os.environ.get("SEERR_PUBLIC_URL", "").rstrip("/")
@@ -200,9 +408,200 @@ def _load_json(path: Path, default: Any) -> Any:
 
 def _save_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    os.replace(tmp, path)
+
+
+_SENSITIVE_AUDIT_KEY_RE = re.compile(r"(secret|token|password|apikey|api_key|authorization)", re.I)
+_PROFILE_4K_RE = re.compile(r"(?:^|[^a-z0-9])(4k|uhd|2160p)(?:[^a-z0-9]|$)", re.I)
+
+
+def _coerce_bool(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "on"):
+            return True
+        if s in ("false", "0", "no", "off"):
+            return False
+    return None
+
+
+def _coerce_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return int(s)
+    return None
+
+
+def _sanitize_audit_value(val: Any) -> Any:
+    if isinstance(val, dict):
+        return {
+            str(k): ("[REDACTED]" if _SENSITIVE_AUDIT_KEY_RE.search(str(k)) else _sanitize_audit_value(v))
+            for k, v in val.items()
+        }
+    if isinstance(val, list):
+        return [_sanitize_audit_value(v) for v in val]
+    return val
+
+
+class WebhookDedupCache:
+    """Bounded TTL cache preventing duplicate webhook deliveries from double-posting to Discord."""
+
+    def __init__(
+        self,
+        ttl_seconds: float = 300.0,
+        max_entries: int = 1000,
+        clock: Any = None,
+    ) -> None:
+        self.ttl_seconds = max(0.0, float(ttl_seconds))
+        self.max_entries = max(1, int(max_entries))
+        self._clock = clock or time.monotonic
+        self._entries: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+
+    def prune(self) -> int:
+        if self.ttl_seconds <= 0:
+            dropped = len(self._entries)
+            self._entries.clear()
+            return dropped
+        now = float(self._clock())
+        expired = [k for k, (ts, _) in self._entries.items() if (now - ts) >= self.ttl_seconds]
+        for k in expired:
+            self._entries.pop(k, None)
+        return len(expired)
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        self.prune()
+        if self.ttl_seconds <= 0 or not key:
+            return None
+        hit = self._entries.get(key)
+        if hit is None:
+            return None
+        self._entries.move_to_end(key)
+        return dict(hit[1])
+
+    def record(self, key: str, meta: dict[str, Any] | None = None) -> None:
+        if self.ttl_seconds <= 0 or not key:
+            return
+        self.prune()
+        now = float(self._clock())
+        self._entries[key] = (now, dict(meta or {}))
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.max_entries:
+            self._entries.popitem(last=False)
+
+    def __len__(self) -> int:
+        self.prune()
+        return len(self._entries)
+
+
+class AuditLogger:
+    """Structured JSONL audit logger with automatic secret redaction."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path
+
+    def record(self, event: str, **fields: Any) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "event": str(event),
+        }
+        for k, v in fields.items():
+            if v is not None:
+                key_s = str(k)
+                entry[key_s] = "[REDACTED]" if _SENSITIVE_AUDIT_KEY_RE.search(key_s) else _sanitize_audit_value(v)
+        line = json.dumps(entry, sort_keys=True, separators=(",", ":"), default=str)
+        audit_std_log.info("%s", line)
+        if self.path is not None:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except Exception as exc:
+                log.warning("Failed writing audit log %s: %s", self.path, exc)
+        return entry
+
+
+def resolve_request_profile(
+    req_data: dict[str, Any] | None = None,
+    webhook_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve 4K UHD vs Standard HD profile metadata and target Discord channel."""
+    rdata = req_data if isinstance(req_data, dict) else {}
+    wh = webhook_payload if isinstance(webhook_payload, dict) else {}
+    wh_req = wh.get("request") if isinstance(wh.get("request"), dict) else {}
+    wh_media = wh.get("media") if isinstance(wh.get("media"), dict) else {}
+    r_media = rdata.get("media") if isinstance(rdata.get("media"), dict) else {}
+
+    profile_id = (
+        _coerce_int(rdata.get("profileId"))
+        if _coerce_int(rdata.get("profileId")) is not None
+        else (
+            _coerce_int(wh_req.get("profileId"))
+            if _coerce_int(wh_req.get("profileId")) is not None
+            else _coerce_int(wh_req.get("profile_id"))
+        )
+    )
+    server_id = (
+        _coerce_int(rdata.get("serverId"))
+        if _coerce_int(rdata.get("serverId")) is not None
+        else (
+            _coerce_int(wh_req.get("serverId"))
+            if _coerce_int(wh_req.get("serverId")) is not None
+            else _coerce_int(wh_req.get("server_id"))
+        )
+    )
+    profile_name = str(
+        rdata.get("profileName")
+        or wh_req.get("profileName")
+        or wh_req.get("profile_name")
+        or ""
+    ).strip()
+    root_folder = str(
+        rdata.get("rootFolder")
+        or wh_req.get("rootFolder")
+        or wh_req.get("root_folder")
+        or ""
+    ).strip()
+
+    explicit_flags = [
+        _coerce_bool(rdata.get("is4k")),
+        _coerce_bool(rdata.get("is4K")),
+        _coerce_bool(wh_req.get("is4k")),
+        _coerce_bool(wh_req.get("is4K")),
+        _coerce_bool(wh_media.get("is4k")),
+        _coerce_bool(wh_media.get("is4K")),
+        _coerce_bool(r_media.get("is4k")),
+    ]
+    explicit_4k = next((flag for flag in explicit_flags if flag is not None), None)
+
+    is_4k = bool(explicit_4k)
+    if profile_id is not None and profile_id in SEERR_4K_PROFILE_IDS:
+        is_4k = True
+    elif explicit_4k is not False and profile_name and _PROFILE_4K_RE.search(profile_name):
+        is_4k = True
+    elif explicit_4k is None and root_folder and _PROFILE_4K_RE.search(root_folder):
+        is_4k = True
+
+    target_channel_id = DISCORD_4K_CHANNEL_ID if (is_4k and DISCORD_4K_CHANNEL_ID > 0) else DISCORD_CHANNEL_ID
+    return {
+        "is_4k": is_4k,
+        "profile_tier": "4k" if is_4k else "standard",
+        "profile_id": profile_id,
+        "profile_name": profile_name,
+        "server_id": server_id,
+        "root_folder": root_folder,
+        "target_channel_id": target_channel_id,
+    }
 
 
 async def api_request(
@@ -342,20 +741,34 @@ def build_request_embed(
     requested_seasons: list[int],
     total_seasons: int | None,
     tmdb_id: int | None,
+    *,
+    is_4k: bool = False,
+    profile_id: int | None = None,
+    profile_name: str = "",
+    root_folder: str = "",
 ) -> discord.Embed:
     display_title = f"{title} ({year})" if year else title
     kind_label = "TV Show" if media_type == "tv" else "Movie"
+    tier_prefix = "[4K UHD] " if is_4k else ""
     url = f"{SEERR_PUBLIC_URL}/{media_type}/{tmdb_id}" if (SEERR_PUBLIC_URL and tmdb_id) else None
 
     embed = discord.Embed(
-        title=f"📥 New {kind_label} Request: {display_title}"[:256],
+        title=f"📥 {tier_prefix}New {kind_label} Request: {display_title}"[:256],
         description=(overview[:350] + "...") if len(overview) > 350 else (overview or "Pending owner approval."),
-        color=0xF39C12,
+        color=0x9B59B6 if is_4k else 0xF39C12,
         url=url,
         timestamp=dt.datetime.now(dt.timezone.utc),
     )
     embed.add_field(name="Requested By", value=requester or "unknown", inline=True)
     embed.add_field(name="Request ID", value=f"`#{request_id}`", inline=True)
+    profile_label = "4K UHD" if is_4k else "Standard (HD)"
+    if profile_name:
+        profile_label = f"{profile_label} ({profile_name})"
+    elif profile_id is not None:
+        profile_label = f"{profile_label} (profile #{profile_id})"
+    embed.add_field(name="Quality Profile", value=profile_label, inline=True)
+    if root_folder:
+        embed.add_field(name="Root Folder", value=f"`{root_folder}`", inline=False)
     if media_type == "tv":
         req_str = ", ".join(str(s) for s in requested_seasons) if requested_seasons else "All / unspecified"
         total_str = f" (of {total_seasons} total)" if total_seasons else ""
@@ -366,7 +779,7 @@ def build_request_embed(
             embed.set_thumbnail(url=poster_path)
         else:
             embed.set_thumbnail(url=f"https://image.tmdb.org/t/p/w300{poster_path}")
-    embed.set_footer(text="Seerr Approver • Owner action required")
+    embed.set_footer(text=f"Seerr Approver v{VERSION} • Owner action required")
     return embed
 
 
@@ -468,13 +881,30 @@ def build_warn_embeds(
 
 
 class SeerrApproverBot(discord.Client):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        dedup_cache: WebhookDedupCache | None = None,
+        audit_logger: AuditLogger | None = None,
+    ) -> None:
         super().__init__(intents=discord.Intents.none())
         self.tree = app_commands.CommandTree(self)
         self.http_session: aiohttp.ClientSession | None = None
         self.web_runner: web.AppRunner | None = None
         self.state_lock = asyncio.Lock()
+        self.dedup_lock = asyncio.Lock()
         self._seerr_admin_user_id: int | None = None
+        self._started_monotonic = time.monotonic()
+        self.dedup_cache = (
+            dedup_cache
+            if dedup_cache is not None
+            else WebhookDedupCache(
+                ttl_seconds=WEBHOOK_DEDUP_TTL_SECONDS,
+                max_entries=WEBHOOK_DEDUP_MAX_ENTRIES,
+            )
+        )
+        default_audit_path = Path(AUDIT_LOG_PATH) if AUDIT_LOG_PATH else (AUDITOR_DATA_DIR / "approver_audit.jsonl")
+        self.audit_log = audit_logger if audit_logger is not None else AuditLogger(default_audit_path)
 
     async def setup_hook(self) -> None:
         self.http_session = aiohttp.ClientSession()
@@ -496,13 +926,18 @@ class SeerrApproverBot(discord.Client):
     async def on_ready(self) -> None:
         log.info("Logged in as %s (id=%s)", self.user, self.user.id if self.user else None)
 
-    async def get_channel_target(self) -> discord.abc.Messageable | None:
-        ch = self.get_channel(DISCORD_CHANNEL_ID)
+    async def get_channel_target(self, channel_id: int | None = None) -> discord.abc.Messageable | None:
+        cid = int(channel_id) if (channel_id and int(channel_id) > 0) else DISCORD_CHANNEL_ID
+        ch = self.get_channel(cid)
         if ch is None:
-            ch = await self.fetch_channel(DISCORD_CHANNEL_ID)
+            ch = await self.fetch_channel(cid)
         return ch  # type: ignore[return-value]
 
-    async def fetch_seerr_request_details(self, request_id: int) -> dict[str, Any]:
+    async def fetch_seerr_request_details(
+        self,
+        request_id: int,
+        webhook_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         assert self.http_session is not None
         headers = {"X-Api-Key": get_seerr_api_key()}
         st, req_data = await api_request(self.http_session, "GET", f"{SEERR_URL}/api/v1/request/{request_id}", headers)
@@ -524,13 +959,14 @@ class SeerrApproverBot(discord.Client):
         requester = req_by.get("plexUsername") or req_by.get("displayName") or req_by.get("username") or req_by.get("email") or "unknown"
         seasons = [int(s["seasonNumber"]) for s in (req_data.get("seasons") or []) if s.get("seasonNumber") is not None]
         total_seasons = details.get("numberOfSeasons")
+        prof = resolve_request_profile(req_data, webhook_payload=webhook_payload)
         return {
             "request_id": request_id,
             "media_id": media.get("id"),
             "media_type": mtype,
             "tmdb_id": tmdb_id,
             "tvdb_id": media.get("tvdbId") or (details.get("externalIds") or {}).get("tvdbId"),
-            "arr_id": media.get("externalServiceId"),
+            "arr_id": media.get("externalServiceId4k") if prof["is_4k"] and media.get("externalServiceId4k") else media.get("externalServiceId"),
             "title": title,
             "year": year,
             "requester": requester,
@@ -539,6 +975,7 @@ class SeerrApproverBot(discord.Client):
             "seasons": seasons,
             "total_seasons": total_seasons,
             "status": req_data.get("status"),
+            **prof,
         }
 
     async def _get_seerr_admin_user_id(self) -> int:
@@ -958,7 +1395,8 @@ class SeerrApproverBot(discord.Client):
         }
 
     async def post_pending_request(self, info: dict[str, Any], channel: discord.abc.Messageable | None = None) -> discord.Message:
-        target = channel or await self.get_channel_target()
+        target_cid = info.get("target_channel_id")
+        target = channel or await self.get_channel_target(channel_id=target_cid)
         embed = build_request_embed(
             request_id=int(info["request_id"]),
             media_type=str(info["media_type"]),
@@ -970,9 +1408,27 @@ class SeerrApproverBot(discord.Client):
             requested_seasons=list(info.get("seasons") or []),
             total_seasons=info.get("total_seasons"),
             tmdb_id=info.get("tmdb_id"),
+            is_4k=bool(info.get("is_4k", False)),
+            profile_id=info.get("profile_id"),
+            profile_name=str(info.get("profile_name") or ""),
+            root_folder=str(info.get("root_folder") or ""),
         )
         view = build_request_view(int(info["request_id"]), str(info["media_type"]), list(info.get("seasons") or []))
-        return await target.send(embed=embed, view=view)
+        msg = await target.send(embed=embed, view=view)
+        self.audit_log.record(
+            "request_posted",
+            request_id=int(info["request_id"]),
+            media_type=str(info["media_type"]),
+            title=str(info.get("title") or ""),
+            requester=str(info.get("requester") or ""),
+            is_4k=bool(info.get("is_4k", False)),
+            profile_tier=str(info.get("profile_tier") or ("4k" if info.get("is_4k") else "standard")),
+            profile_id=info.get("profile_id"),
+            channel_id=int(target_cid) if target_cid else DISCORD_CHANNEL_ID,
+            message_id=str(getattr(msg, "id", "")),
+            outcome="posted",
+        )
+        return msg
 
     async def post_stale_item(self, item: dict[str, Any], channel: discord.abc.Messageable | None = None) -> discord.Message:
         target = channel or await self.get_channel_target()
@@ -1122,6 +1578,14 @@ class SeerrApproverBot(discord.Client):
         embed.color = color
         embed.add_field(name="Decision", value=status_text, inline=False)
         await interaction.message.edit(embed=embed, view=None)
+        self.audit_log.record(
+            f"decision_{action}",
+            request_id=request_id,
+            actor_id=int(interaction.user.id),
+            actor=str(interaction.user),
+            http_status=st,
+            outcome="already_handled" if st in (404, 409) else "completed",
+        )
 
     async def _handle_audit_button(self, interaction: discord.Interaction, parts: list[str]) -> None:
         assert self.http_session is not None
@@ -1146,6 +1610,13 @@ class SeerrApproverBot(discord.Client):
             embed.color = 0x3498DB
             embed.add_field(name="Decision", value=f"✅ Kept by {interaction.user.mention} at {now_utc_str()} (excluded from future alerts)", inline=False)
             await interaction.message.edit(embed=embed, view=None)
+            self.audit_log.record(
+                "audit_keep",
+                media_id=media_id,
+                actor_id=int(interaction.user.id),
+                actor=str(interaction.user),
+                outcome="kept",
+            )
             return
 
         if action == "purge_confirm":
@@ -1191,6 +1662,19 @@ class SeerrApproverBot(discord.Client):
                 inline=False,
             )
             await interaction.message.edit(embed=embed, view=None)
+            self.audit_log.record(
+                "audit_purge",
+                media_id=media_id,
+                media_type=mtype,
+                title=str(item.get("title") or ""),
+                size_gb=size_gb,
+                actor_id=int(interaction.user.id),
+                actor=str(interaction.user),
+                queue_cancelled=int(res["queue_cancelled"]),
+                arr_excluded=bool(res["arr_excluded"]),
+                blocklisted=bool(res["blocklisted"]),
+                outcome="purged",
+            )
 
     def _register_commands(self) -> None:
         @self.tree.command(name="pending", description="Post interactive Approve/Deny cards for pending Seerr requests")
@@ -1310,11 +1794,33 @@ class SeerrApproverBot(discord.Client):
             return True
         auth = request.headers.get("Authorization", "").strip()
         xsec = request.headers.get("X-Webhook-Secret", "").strip()
-        return auth == f"Bearer {WEBHOOK_SECRET}" or auth == WEBHOOK_SECRET or xsec == WEBHOOK_SECRET
+        if xsec and hmac.compare_digest(xsec, WEBHOOK_SECRET):
+            return True
+        if not auth:
+            return False
+        if hmac.compare_digest(auth, WEBHOOK_SECRET):
+            return True
+        parts = auth.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return hmac.compare_digest(parts[1].strip(), WEBHOOK_SECRET)
+        return False
+
+    async def _parse_json_object(self, request: web.Request, endpoint: str) -> tuple[dict[str, Any] | None, web.Response | None]:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            self.audit_log.record("webhook_invalid", endpoint=endpoint, outcome="invalid_json", error=str(exc))
+            return None, web.json_response({"error": "invalid json"}, status=400)
+        if not isinstance(payload, dict):
+            self.audit_log.record("webhook_invalid", endpoint=endpoint, outcome="non_object_json")
+            return None, web.json_response({"error": "json object required"}, status=400)
+        return payload, None
 
     async def _start_web_server(self) -> None:
         app = web.Application()
         app.router.add_get("/health", self._http_health)
+        app.router.add_get("/healthz", self._http_healthz)
+        app.router.add_post("/webhook", self._http_seerr_webhook)
         app.router.add_post("/webhook/seerr", self._http_seerr_webhook)
         app.router.add_post("/webhook/stale", self._http_stale_webhook)
         app.router.add_post("/webhook/warn", self._http_warn_webhook)
@@ -1324,55 +1830,256 @@ class SeerrApproverBot(discord.Client):
         await site.start()
         log.info("Internal HTTP webhook server listening on 0.0.0.0:%s", HTTP_PORT)
 
+    def _health_payload(self) -> dict[str, Any]:
+        ready = bool(self.is_ready())
+        return {
+            "ok": ready,
+            "discord_ready": ready,
+            "version": VERSION,
+            "uptime_seconds": round(max(0.0, time.monotonic() - self._started_monotonic), 2),
+            "dedup_cache_size": len(self.dedup_cache),
+            "audit_log_enabled": self.audit_log.path is not None,
+        }
+
     async def _http_health(self, _request: web.Request) -> web.Response:
-        if self.is_ready():
-            return web.json_response({"ok": True, "discord_ready": True})
-        return web.json_response({"ok": False, "discord_ready": False}, status=503)
+        body = self._health_payload()
+        return web.json_response(body, status=200 if body["ok"] else 503)
+
+    async def _http_healthz(self, _request: web.Request) -> web.Response:
+        body = self._health_payload()
+        return web.json_response(body, status=200 if body["ok"] else 503)
 
     async def _http_seerr_webhook(self, request: web.Request) -> web.Response:
+        endpoint = str(getattr(request, "path", "") or "/webhook/seerr")
         if not self._auth_ok(request):
+            self.audit_log.record("webhook_auth_failed", endpoint=endpoint, outcome="unauthorized")
             return web.json_response({"error": "unauthorized"}, status=401)
-        payload = await request.json()
-        ntype = str(payload.get("notification_type") or "")
+        payload, err = await self._parse_json_object(request, endpoint)
+        if err is not None or payload is None:
+            return err  # type: ignore[return-value]
+        ntype = str(payload.get("notification_type") or "").strip()
         log.info("Received Seerr webhook notification_type=%s", ntype)
         if ntype == "TEST_NOTIFICATION":
+            self.audit_log.record("webhook_received", endpoint=endpoint, notification_type=ntype, outcome="test")
             return web.json_response({"ok": True, "test": True})
         if ntype == "MEDIA_PENDING":
-            req_obj = payload.get("request") or {}
-            req_id = req_obj.get("request_id") or req_obj.get("id")
-            if not req_id:
+            req_obj = payload.get("request") if isinstance(payload.get("request"), dict) else {}
+            req_id = _coerce_int(req_obj.get("request_id"))
+            if req_id is None:
+                req_id = _coerce_int(req_obj.get("id"))
+            if req_id is None or req_id <= 0:
+                self.audit_log.record("webhook_invalid", endpoint=endpoint, notification_type=ntype, outcome="missing_request_id")
                 return web.json_response({"error": "missing request_id"}, status=400)
-            info = await self.fetch_seerr_request_details(int(req_id))
-            msg = await self.post_pending_request(info)
-            return web.json_response({"ok": True, "request_id": int(req_id), "message_id": str(msg.id)})
+            dedup_key = f"seerr:{ntype}:{req_id}"
+            async with self.dedup_lock:
+                cached = self.dedup_cache.get(dedup_key)
+                if cached is not None:
+                    self.audit_log.record(
+                        "webhook_deduplicated",
+                        endpoint=endpoint,
+                        notification_type=ntype,
+                        request_id=req_id,
+                        profile_tier=cached.get("profile_tier"),
+                        message_id=cached.get("message_id"),
+                        outcome="deduplicated",
+                    )
+                    return web.json_response(
+                        {
+                            "ok": True,
+                            "deduplicated": True,
+                            "request_id": req_id,
+                            "profile_tier": cached.get("profile_tier"),
+                            "message_id": cached.get("message_id"),
+                        }
+                    )
+                info = await self.fetch_seerr_request_details(req_id, webhook_payload=payload)
+                msg = await self.post_pending_request(info)
+                self.dedup_cache.record(
+                    dedup_key,
+                    {
+                        "message_id": str(msg.id),
+                        "profile_tier": info["profile_tier"],
+                        "channel_id": info["target_channel_id"],
+                    },
+                )
+            return web.json_response(
+                {
+                    "ok": True,
+                    "request_id": req_id,
+                    "is_4k": bool(info["is_4k"]),
+                    "profile_tier": info["profile_tier"],
+                    "channel_id": info["target_channel_id"],
+                    "message_id": str(msg.id),
+                }
+            )
+        self.audit_log.record("webhook_received", endpoint=endpoint, notification_type=ntype, outcome="ignored")
         return web.json_response({"ok": True, "ignored": ntype})
 
     async def _http_stale_webhook(self, request: web.Request) -> web.Response:
         if not self._auth_ok(request):
+            self.audit_log.record("webhook_auth_failed", endpoint="/webhook/stale", outcome="unauthorized")
             return web.json_response({"error": "unauthorized"}, status=401)
-        item = await request.json()
-        if not item.get("media_id"):
+        item, err = await self._parse_json_object(request, "/webhook/stale")
+        if err is not None or item is None:
+            return err  # type: ignore[return-value]
+        media_id = _coerce_int(item.get("media_id"))
+        if media_id is None or media_id <= 0:
+            self.audit_log.record("webhook_invalid", endpoint="/webhook/stale", outcome="missing_media_id")
             return web.json_response({"error": "missing media_id"}, status=400)
-        msg = await self.post_stale_item(item)
-        return web.json_response({"ok": True, "media_id": int(item["media_id"]), "message_id": str(msg.id)})
+        dedup_key = f"stale:{media_id}"
+        async with self.dedup_lock:
+            cached = self.dedup_cache.get(dedup_key)
+            if cached is not None:
+                self.audit_log.record(
+                    "webhook_deduplicated",
+                    endpoint="/webhook/stale",
+                    media_id=media_id,
+                    message_id=cached.get("message_id"),
+                    outcome="deduplicated",
+                )
+                return web.json_response(
+                    {"ok": True, "deduplicated": True, "media_id": media_id, "message_id": cached.get("message_id")}
+                )
+            msg = await self.post_stale_item(item)
+            self.dedup_cache.record(dedup_key, {"message_id": str(msg.id)})
+        self.audit_log.record(
+            "stale_card_posted",
+            endpoint="/webhook/stale",
+            media_id=media_id,
+            title=str(item.get("title") or ""),
+            message_id=str(msg.id),
+            outcome="posted",
+        )
+        return web.json_response({"ok": True, "media_id": media_id, "message_id": str(msg.id)})
 
     async def _http_warn_webhook(self, request: web.Request) -> web.Response:
         if not self._auth_ok(request):
+            self.audit_log.record("webhook_auth_failed", endpoint="/webhook/warn", outcome="unauthorized")
             return web.json_response({"error": "unauthorized"}, status=401)
-        payload = await request.json()
+        payload, err = await self._parse_json_object(request, "/webhook/warn")
+        if err is not None or payload is None:
+            return err  # type: ignore[return-value]
         items = payload.get("items")
         if not isinstance(items, list) or not items:
+            self.audit_log.record("webhook_invalid", endpoint="/webhook/warn", outcome="missing_items")
             return web.json_response({"error": "missing items"}, status=400)
-        warn_days = int(payload.get("warn_days") or WARN_DAYS)
-        purge_days = int(payload.get("purge_days") or PURGE_DAYS)
-        grace_days = int(payload.get("grace_days") or max(1, purge_days - warn_days))
-        manual_notice = bool(payload.get("manual_notice", False))
-        msg = await self.post_warn_digest(items, warn_days, purge_days, grace_days, manual_notice=manual_notice)
-        return web.json_response({"ok": True, "posted": len(items), "message_id": str(msg.id)})
+        valid_items: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                self.audit_log.record("webhook_invalid", endpoint="/webhook/warn", outcome="invalid_item")
+                return web.json_response({"error": "every item must be an object with positive integer media_id"}, status=400)
+            mid = _coerce_int(it.get("media_id"))
+            if mid is None or mid <= 0:
+                self.audit_log.record("webhook_invalid", endpoint="/webhook/warn", outcome="invalid_media_id")
+                return web.json_response({"error": "every item must have a positive integer media_id"}, status=400)
+            valid_items.append(it)
+
+        def _parse_pos_day(raw_val: Any, default_val: int, field_name: str) -> tuple[int | None, web.Response | None]:
+            if raw_val is None or raw_val == "":
+                return max(1, int(default_val)), None
+            parsed = _coerce_int(raw_val)
+            if parsed is None or parsed <= 0:
+                self.audit_log.record("webhook_invalid", endpoint="/webhook/warn", outcome=f"invalid_{field_name}")
+                return None, web.json_response({"error": f"{field_name} must be a positive integer"}, status=400)
+            return parsed, None
+
+        warn_days, err_w = _parse_pos_day(payload.get("warn_days"), WARN_DAYS, "warn_days")
+        if err_w is not None or warn_days is None:
+            return err_w  # type: ignore[return-value]
+        purge_days, err_p = _parse_pos_day(payload.get("purge_days"), PURGE_DAYS, "purge_days")
+        if err_p is not None or purge_days is None:
+            return err_p  # type: ignore[return-value]
+        grace_days, err_g = _parse_pos_day(payload.get("grace_days"), max(1, purge_days - warn_days), "grace_days")
+        if err_g is not None or grace_days is None:
+            return err_g  # type: ignore[return-value]
+        manual_notice = bool(_coerce_bool(payload.get("manual_notice")))
+        ids_sig = ",".join(str(x) for x in sorted(int(it["media_id"]) for it in valid_items))
+        digest_hash = hashlib.sha256(f"{manual_notice}:{warn_days}:{purge_days}:{ids_sig}".encode("utf-8")).hexdigest()[:16]
+        dedup_key = f"warn:{digest_hash}"
+        async with self.dedup_lock:
+            cached = self.dedup_cache.get(dedup_key)
+            if cached is not None:
+                self.audit_log.record(
+                    "webhook_deduplicated",
+                    endpoint="/webhook/warn",
+                    item_count=len(valid_items),
+                    manual_notice=manual_notice,
+                    message_id=cached.get("message_id"),
+                    outcome="deduplicated",
+                )
+                return web.json_response(
+                    {
+                        "ok": True,
+                        "deduplicated": True,
+                        "posted": len(valid_items),
+                        "message_id": cached.get("message_id"),
+                    }
+                )
+            msg = await self.post_warn_digest(valid_items, warn_days, purge_days, grace_days, manual_notice=manual_notice)
+            self.dedup_cache.record(dedup_key, {"message_id": str(msg.id)})
+        self.audit_log.record(
+            "warn_digest_posted",
+            endpoint="/webhook/warn",
+            item_count=len(valid_items),
+            warn_days=warn_days,
+            purge_days=purge_days,
+            manual_notice=manual_notice,
+            message_id=str(msg.id),
+            outcome="posted",
+        )
+        return web.json_response({"ok": True, "posted": len(valid_items), "message_id": str(msg.id)})
 
 
-def main() -> None:
-    if not DISCORD_BOT_TOKEN or not DISCORD_CHANNEL_ID or not OWNER_IDS:
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="seerr-discord-approver",
+        description="Discord Gateway bot + webhook receiver for Seerr request approvals and unwatched media reviews.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Validate required environment configuration and exit without connecting to Discord",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_arg_parser().parse_args(argv)
+    missing = [
+        name
+        for name, ok in (
+            ("DISCORD_BOT_TOKEN", bool(DISCORD_BOT_TOKEN)),
+            ("DISCORD_CHANNEL_ID", bool(DISCORD_CHANNEL_ID)),
+            ("DISCORD_OWNER_IDS/DISCORD_OWNER_ID", bool(OWNER_IDS)),
+        )
+        if not ok
+    ]
+    if args.check_config:
+        if missing:
+            raise SystemExit(f"Missing required configuration: {', '.join(missing)}")
+        if not (1 <= HTTP_PORT <= 65535):
+            raise SystemExit(f"Invalid HTTP_PORT={HTTP_PORT}; must be between 1 and 65535.")
+        warnings: list[str] = []
+        if not WEBHOOK_SECRET:
+            warnings.append("WEBHOOK_SECRET is empty; webhook endpoints will accept unauthenticated requests")
+            log.warning("%s", warnings[-1])
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "version": VERSION,
+                    "http_port": HTTP_PORT,
+                    "has_4k_channel": DISCORD_4K_CHANNEL_ID > 0,
+                    "webhook_auth_enabled": bool(WEBHOOK_SECRET),
+                    "warnings": warnings,
+                }
+            )
+        )
+        return
+    if not _HAS_RUNTIME_DEPS:
+        raise SystemExit("Missing runtime dependencies (discord.py, aiohttp). Install with: pip install -r requirements.txt")
+    if missing:
         raise SystemExit("DISCORD_BOT_TOKEN, DISCORD_CHANNEL_ID, and DISCORD_OWNER_IDS/DISCORD_OWNER_ID are required.")
     bot = SeerrApproverBot()
     bot.run(DISCORD_BOT_TOKEN, log_handler=None)

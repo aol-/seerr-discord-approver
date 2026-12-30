@@ -1,10 +1,14 @@
-# Seerr Discord Approver (`v1.3.0`)
+# Seerr Discord Approver (`v1.4.0`)
 
-Lightweight, self-hosted Discord Gateway bot and webhook receiver for interactive **Seerr** request approvals and Discord-localized unwatched media alerts & cleanup with permanent watchlist blocklisting.
+Lightweight, self-hosted Discord Gateway bot and webhook receiver for interactive **Seerr** request approvals (with 4K UHD vs Standard profile routing) and Discord-localized unwatched media alerts & cleanup with permanent watchlist blocklisting.
 
 ## Features
 
-- **Interactive Request Approvals (`MEDIA_PENDING`):** Receives Seerr webhook events and posts rich embeds with **Approve**, **Season N Only** (for multi-season TV requests), **Deny**, and **Deny & Block** (declines, cancels queued downloads, adds Arr import-list exclusion, and blocklists in Seerr so Plex Watchlist Sync cannot re-request it).
+- **Interactive Request Approvals (`POST /webhook` & `POST /webhook/seerr`):** Receives Seerr `MEDIA_PENDING` webhook events with constant-time secret validation (`Authorization: Bearer <secret>` or `X-Webhook-Secret`) and posts rich embeds with **Approve**, **Season N Only** (for multi-season TV requests), **Deny**, and **Deny & Block** (declines, cancels queued downloads, adds Arr import-list exclusion, and blocklists in Seerr so Plex Watchlist Sync cannot re-request it).
+- **4K UHD vs Standard Profile Routing:** Automatically detects 4K requests (`is4k`, `SEERR_4K_PROFILE_IDS`, or 4K/UHD/2160p profile/root-folder hints), highlights them with a dedicated purple `[4K UHD]` embed badge and Quality Profile field, and optionally routes them to `DISCORD_4K_CHANNEL_ID` (falling back to `DISCORD_CHANNEL_ID`).
+- **Webhook Deduplication Cache:** Bounded TTL cache (`WEBHOOK_DEDUP_TTL_SECONDS`, `WEBHOOK_DEDUP_MAX_ENTRIES`) prevents duplicate Seerr/auditor webhook retries across `/webhook`, `/webhook/seerr`, `/webhook/stale`, and `/webhook/warn` from double-posting cards to Discord.
+- **Readiness & Health Endpoints (`GET /healthz` & `GET /health`):** Reports Discord Gateway readiness (`200` when ready, `503` while connecting), version, uptime, dedup cache size, and audit log status.
+- **Structured Request Audit Logging:** Emits sanitized newline-delimited JSON (`approver_audit.jsonl` or `AUDIT_LOG_PATH`) for webhook receipts, auth failures, deduplicated retries, posted cards, and owner button decisions while automatically redacting secret/token fields.
 - **Localized Day-90 Unwatched Warning Digests (`POST /webhook/warn`):** Receives grouped Day-90 heads-up digests and manual unwatched notices from [`seerr-watch-auditor`](https://github.com/aol-/seerr-watch-auditor) and posts them directly into the configured Discord channel (no user emails sent).
 - **Interactive Day-120 Unwatched Review & Permanent Purge (`POST /webhook/stale`):** Works alongside [`seerr-watch-auditor`](https://github.com/aol-/seerr-watch-auditor) to post **Keep** and **Purge** (2-step **Confirm Purge & Blocklist**) buttons that:
   1. Cancel active/queued downloads in Sonarr/Radarr (with `removeFromClient=true`) and sweep matching SABnzbd queue items before deleting so already-queued grabs never finish downloading afterward (automatically resolves unredacted SABnzbd API keys from mounted Radarr/Sonarr SQLite DBs, `sabnzbd.ini`, or optional `SABNZBD_URL`/`SABNZBD_API_KEY` env overrides, avoiding Sonarr v4 / Radarr v5 `/api/v3/downloadclient` masked `"********"` keys).
@@ -17,15 +21,21 @@ Lightweight, self-hosted Discord Gateway bot and webhook receiver for interactiv
 
 ## Quick Start
 
-1. Copy `.env.example` to `.env` and fill in your Discord Bot Token, Guild ID, Channel ID, Owner User ID(s), and a random `WEBHOOK_SECRET`.
+1. Copy `.env.example` to `.env` and fill in your Discord Bot Token, Guild ID, Channel ID, Owner User ID(s), and a random `WEBHOOK_SECRET` (plus optional `DISCORD_4K_CHANNEL_ID` / `SEERR_4K_PROFILE_IDS`).
 2. Adjust volume mounts in `docker-compose.example.yml` and run:
    ```bash
    docker compose up -d --build
    ```
 3. In **Seerr → Settings → Notifications → Webhook**:
-   - Enable the webhook agent and set **Webhook URL** to `http://seerr-discord-approver:8088/webhook/seerr`
+   - Enable the webhook agent and set **Webhook URL** to `http://seerr-discord-approver:8088/webhook/seerr` (or `/webhook`)
    - Set **Authorization Header** to `Bearer <your-WEBHOOK_SECRET>`
    - Enable **Request Pending Approval** (`MEDIA_PENDING`)
+
+## Running Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ## License
 
